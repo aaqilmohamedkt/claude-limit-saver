@@ -4,8 +4,11 @@ version = "0.1.0"
 edition = "2021"
 description = "Compress prompts and context so Claude usage limits last longer. Local, private, no network."
 license = "MIT"
+repository = "https://github.com/aaqilmohamedkt/claude-limit-saver"
+readme = "README.md"
 keywords = ["claude", "prompt", "compression", "tokens", "cli"]
 categories = ["command-line-utilities", "text-processing"]
+exclude = ["LAUNCH-KIT.txt"]
 
 [[bin]]
 name = "clsaver"

@@ -1,11 +1,38 @@
 # Claude Limit Saver (`clsaver`)
 
+[![crates.io](https://img.shields.io/crates/v/claude-limit-saver.svg)](https://crates.io/crates/claude-limit-saver)
+[![crates.io downloads](https://img.shields.io/crates/d/claude-limit-saver.svg)](https://crates.io/crates/claude-limit-saver)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![GitHub stars](https://img.shields.io/github/stars/aaqilmohamedkt/claude-limit-saver.svg)](https://github.com/aaqilmohamedkt/claude-limit-saver/stargazers)
+
 **Make your Claude usage limit last longer.** A fast, local Rust CLI that
 compresses prompts and context, warns you before a huge paste burns your
 window, turns long chats into compact briefs, and tracks your token budget.
 
 No account. No API key. No network. No telemetry. Your text never leaves
 your machine.
+
+```bash
+cargo install claude-limit-saver
+```
+
+## Demo
+
+Real output on [`examples/verbose-prompt.txt`](examples/verbose-prompt.txt) — a
+duplicated, verbose prompt with a code block:
+
+```text
+$ clsaver analyze examples/verbose-prompt.txt
+Original:   ~143 tokens (543 chars)
+Compressed: ~80 tokens (318 chars)
+Savings:    ~63 tokens (44.1%)
+Warning: High redundancy: compression alone saves ~44% of tokens.
+```
+
+**44% fewer tokens, same meaning** — and the fenced code block passes through
+byte-for-byte, never rewritten.
+
+If this saves your limit even once, a ⭐ helps other Claude users find it.
 
 ## Why
 
@@ -32,7 +59,11 @@ rewrites fenced code blocks.
 
 ## Install
 
-Requires [Rust](https://rustup.rs) (stable).
+```bash
+cargo install claude-limit-saver
+```
+
+Requires [Rust](https://rustup.rs) (stable). Or build from source:
 
 ```bash
 git clone https://github.com/aaqilmohamedkt/claude-limit-saver.git
