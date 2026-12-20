@@ -1,50 +1,140 @@
-//! clsaver — Claude Limit Saver CLI.
-//!
-//! Usage:
-//!   clsaver compress  [file] [-o out]     Compress a prompt/context
-//!   clsaver estimate  [file]              Estimate tokens
-//!   clsaver analyze   [file]              Savings + warnings report
-//!   clsaver summarize [file]              Build a compact chat brief
-//!   clsaver chunk     [file] [--max-tokens N]
-//!   clsaver budget show|record <tokens>|reset [--limit N] [--file path]
-//!
-//! Input comes from a file argument, or stdin when omitted / "-".
-//! Everything runs locally. No network, no account, no telemetry.
+//! clsaver — Claude Limit Saver CLI (v0.2).
+//! Local only: no network, no account, no telemetry.
 
-use claude_limit_saver::{analyze, chunk_text, compress, estimate_tokens, summarize_prep, Budget, BudgetLevel};
+use claude_limit_saver::*;
 use std::env;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::process::exit;
+use std::path::Path;
+use std::process::{exit, Command, Stdio};
+use std::time::{Duration, Instant, SystemTime};
 
 fn print_help() {
     println!(
-        "clsaver — make your Claude usage limit last longer\n\
+        "clsaver — make your Claude usage limit last longer (v0.2)\n\
          \n\
          USAGE:\n\
-         \x20 clsaver compress  [file] [-o out]        Compress prompt/context (code blocks untouched)\n\
-         \x20 clsaver estimate  [file]                 Estimate tokens\n\
-         \x20 clsaver analyze   [file]                 Savings + huge-paste warnings\n\
-         \x20 clsaver summarize [file]                 Compact brief to continue a long chat cheaply\n\
-         \x20 clsaver chunk     [file] [--max-tokens N] Split a huge paste into safe chunks\n\
-         \x20 clsaver budget show [--file path]\n\
-         \x20 clsaver budget record <tokens> [--limit N] [--file path]\n\
-         \x20 clsaver budget reset [--limit N] [--file path]\n\
+         \x20 clsaver compress  [file] [--mode safe|aggressive] [--copy] [-o out]\n\
+         \x20 clsaver code      [file] [--lang rust]      Minify code (comments/blanks, strings kept)\n\
+         \x20 clsaver logs      [file]                    Deduplicate logs/errors [xN]\n\
+         \x20 clsaver json      [file] [--mode aggressive] Compact JSON (aggressive prunes null/empty)\n\
+         \x20 clsaver diff      <old> <new>               Diff-only context for follow-ups\n\
+         \x20 clsaver cache     [file]                    Prompt-cache structure: stable prefix first\n\
+         \x20 clsaver estimate  [file] [--model sonnet]   Estimate tokens (+ model budget context)\n\
+         \x20 clsaver analyze   [file]                    Safe vs aggressive savings + warnings\n\
+         \x20 clsaver summarize [file]                    Smart brief: decisions/files/errors/next steps\n\
+         \x20 clsaver chunk     [file] [--max-tokens N]   Split huge paste into safe chunks\n\
+         \x20 clsaver benchmark [file]                    Savings benchmark (built-in samples or file)\n\
+         \x20 clsaver watch     <file> [-o out] [--mode aggressive]  Re-compress on every save\n\
+         \x20 clsaver config    init|show                 .clsaver.toml defaults (mode/model/max_tokens/copy)\n\
+         \x20 clsaver budget show|record <tokens>|reset [--model haiku|sonnet|opus] [--limit N]\n\
          \n\
-         Input: file argument, or stdin. Examples:\n\
-         \x20 clsaver compress prompt.txt\n\
-         \x20 cat chat-export.txt | clsaver summarize\n\
-         \x20 clsaver analyze big-log.txt"
+         Input: file, stdin pipe, or --clipboard. Output: stdout, -o file, or --copy to clipboard.\n\
+         Examples:\n\
+         \x20 clsaver compress prompt.txt --mode aggressive --copy\n\
+         \x20 cat big.log | clsaver logs\n\
+         \x20 clsaver diff old.rs new.rs | clsaver estimate\n\
+         \x20 clsaver watch context.md -o context.min.md --mode aggressive"
     );
 }
 
+fn flag_value(args: &[String], flag: &str) -> Option<String> {
+    args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+}
+fn has_flag(args: &[String], flag: &str) -> bool {
+    args.iter().any(|a| a == flag)
+}
+fn positionals(args: &[String]) -> Vec<String> {
+    let value_flags = ["-o", "--mode", "--lang", "--max-tokens", "--limit", "--file", "--model", "--config", "--interval-ms", "--max-runs"];
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if value_flags.contains(&args[i].as_str()) {
+            i += 2;
+        } else if args[i].starts_with('-') && args[i] != "-" {
+            i += 1;
+        } else {
+            out.push(args[i].clone());
+            i += 1;
+        }
+    }
+    out
+}
+
+fn load_config(args: &[String]) -> Config {
+    let path = flag_value(args, "--config").unwrap_or_else(|| ".clsaver.toml".to_string());
+    fs::read_to_string(&path)
+        .map(|t| Config::from_file_text(&t))
+        .unwrap_or_default()
+}
+fn mode_of(args: &[String], cfg: &Config) -> Mode {
+    flag_value(args, "--mode")
+        .and_then(|v| Mode::parse(&v))
+        .unwrap_or(cfg.mode)
+}
+fn model_of(args: &[String], cfg: &Config) -> Option<Model> {
+    flag_value(args, "--model")
+        .and_then(|v| Model::parse(&v))
+        .or(cfg.model)
+}
+
+fn clipboard_read() -> Option<String> {
+    for (cmd, a) in [
+        ("pbpaste", vec![]),
+        ("wl-paste", vec![]),
+        ("xclip", vec!["-selection", "clipboard", "-o"]),
+        ("xsel", vec!["--clipboard", "--output"]),
+    ] {
+        if let Ok(out) = Command::new(cmd).args(&a).output() {
+            if out.status.success() {
+                return Some(String::from_utf8_lossy(&out.stdout).into_owned());
+            }
+        }
+    }
+    None
+}
+fn clipboard_write(text: &str) -> bool {
+    for (cmd, a) in [
+        ("pbcopy", vec![]),
+        ("wl-copy", vec![]),
+        ("xclip", vec!["-selection", "clipboard"]),
+        ("xsel", vec!["--clipboard", "--input"]),
+        ("clip.exe", vec![]),
+    ] {
+        if let Ok(mut child) = Command::new(cmd)
+            .args(&a)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(text.as_bytes());
+            }
+            if child.wait().map(|s| s.success()).unwrap_or(false) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn read_input(args: &[String]) -> String {
-    let file = args.iter().find(|a| !a.starts_with('-'));
-    match file {
+    if has_flag(args, "--clipboard") {
+        match clipboard_read() {
+            Some(t) => return t,
+            None => {
+                eprintln!("clsaver: no clipboard tool found (pbpaste/wl-paste/xclip/xsel)");
+                exit(1);
+            }
+        }
+    }
+    let pos = positionals(args);
+    match pos.first() {
         Some(path) if path != "-" => match fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(err) => {
-                eprintln!("clsaver: cannot read {}: {}", path, err);
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("clsaver: cannot read {}: {}", path, e);
                 exit(1);
             }
         },
@@ -59,16 +149,17 @@ fn read_input(args: &[String]) -> String {
     }
 }
 
-fn flag_value(args: &[String], flag: &str) -> Option<String> {
-    args.windows(2)
-        .find(|w| w[0] == flag)
-        .map(|w| w[1].clone())
-}
-
-fn write_output(args: &[String], text: &str) {
+fn write_output(args: &[String], cfg: &Config, text: &str) {
+    if has_flag(args, "--copy") || cfg.copy {
+        if clipboard_write(text) {
+            eprintln!("clsaver: copied to clipboard (~{} tokens)", estimate_tokens(text));
+            return;
+        }
+        eprintln!("clsaver: no clipboard tool found, printing instead");
+    }
     if let Some(path) = flag_value(args, "-o") {
-        if let Err(err) = fs::write(&path, text) {
-            eprintln!("clsaver: cannot write {}: {}", path, err);
+        if let Err(e) = fs::write(&path, text) {
+            eprintln!("clsaver: cannot write {}: {}", path, e);
             exit(1);
         }
         eprintln!("clsaver: wrote {}", path);
@@ -78,26 +169,42 @@ fn write_output(args: &[String], text: &str) {
     }
 }
 
-fn budget_command(args: &[String]) {
+fn report_savings(label: &str, before: &str, after: &str) {
+    let (b, a) = (estimate_tokens(before), estimate_tokens(after));
+    eprintln!(
+        "clsaver {}: ~{} -> ~{} tokens (saved ~{}, {:.1}%)",
+        label,
+        b,
+        a,
+        b.saturating_sub(a),
+        pct_saved(b, a)
+    );
+}
+
+fn budget_command(args: &[String], cfg: &Config) {
     let path = flag_value(args, "--file")
         .unwrap_or_else(|| ".claude-limit-saver-budget.txt".to_string());
-    let limit_flag = flag_value(args, "--limit").and_then(|v| v.parse::<usize>().ok());
-    let action = args.first().map(|s| s.as_str()).unwrap_or("show");
-
+    let model = model_of(args, cfg);
+    let limit_flag = flag_value(args, "--limit")
+        .and_then(|v| v.parse::<usize>().ok())
+        .or_else(|| model.map(|m| m.planning_budget()));
+    let action = positionals(args).first().cloned().unwrap_or_else(|| "show".into());
     let load = |path: &str| -> Budget {
         fs::read_to_string(path)
             .ok()
-            .and_then(|text| Budget::from_file_text(&text))
-            .unwrap_or_else(|| Budget::new(limit_flag.unwrap_or(100_000)))
+            .and_then(|t| Budget::from_file_text(&t))
+            .unwrap_or_else(|| Budget::new(limit_flag.unwrap_or(200_000)))
     };
-
-    match action {
-        "show" => {
-            let budget = load(&path);
-            print_budget(&budget);
+    let save = |path: &str, b: &Budget| {
+        if let Err(e) = fs::write(path, b.to_file_text()) {
+            eprintln!("clsaver: cannot write {}: {}", path, e);
+            exit(1);
         }
+    };
+    match action.as_str() {
+        "show" => print_budget(&load(&path), model),
         "record" => {
-            let tokens = args
+            let tokens = positionals(args)
                 .get(1)
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or_else(|| {
@@ -109,13 +216,13 @@ fn budget_command(args: &[String]) {
                 budget.limit_tokens = limit;
             }
             budget.record(tokens);
-            save_budget(&path, &budget);
-            print_budget(&budget);
+            save(&path, &budget);
+            print_budget(&budget, model);
         }
         "reset" => {
-            let budget = Budget::new(limit_flag.unwrap_or(100_000));
-            save_budget(&path, &budget);
-            print_budget(&budget);
+            let budget = Budget::new(limit_flag.unwrap_or(200_000));
+            save(&path, &budget);
+            print_budget(&budget, model);
         }
         other => {
             eprintln!("clsaver: unknown budget action '{}' (show|record|reset)", other);
@@ -124,20 +231,21 @@ fn budget_command(args: &[String]) {
     }
 }
 
-fn save_budget(path: &str, budget: &Budget) {
-    if let Err(err) = fs::write(path, budget.to_file_text()) {
-        eprintln!("clsaver: cannot write {}: {}", path, err);
-        exit(1);
-    }
-}
-
-fn print_budget(budget: &Budget) {
+fn print_budget(budget: &Budget, model: Option<Model>) {
     let level = match budget.level() {
         BudgetLevel::Ok => "OK",
-        BudgetLevel::Warning => "WARNING (>=70% used — compress prompts, start fresh chats)",
-        BudgetLevel::Danger => "DANGER (>=90% used — summarize and switch to a fresh chat)",
-        BudgetLevel::Exceeded => "EXCEEDED (budget used up)",
+        BudgetLevel::Warning => "WARNING (>=70% — compress, fresh chats, cheaper model)",
+        BudgetLevel::Danger => "DANGER (>=90% — summarize and switch chat/model)",
+        BudgetLevel::Exceeded => "EXCEEDED",
     };
+    if let Some(m) = model {
+        println!(
+            "Model: {} (context ~{} tokens, relative cost x{}, planning budget — Anthropic limits are not published exactly)",
+            m.name(),
+            m.context_tokens(),
+            m.relative_cost()
+        );
+    }
     println!(
         "Budget: {} / {} tokens used ({:.1}%), {} remaining — {}",
         budget.used_tokens,
@@ -148,37 +256,150 @@ fn print_budget(budget: &Budget) {
     );
 }
 
+fn watch_command(args: &[String], cfg: &Config) {
+    let pos = positionals(args);
+    let file = pos.first().cloned().unwrap_or_else(|| {
+        eprintln!("clsaver: usage: clsaver watch <file> [-o out] [--mode aggressive]");
+        exit(1);
+    });
+    let mode = mode_of(args, cfg);
+    let interval = flag_value(args, "--interval-ms")
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(500);
+    let max_runs = flag_value(args, "--max-runs").and_then(|v| v.parse::<usize>().ok());
+    eprintln!("clsaver watch: {} (mode {}, Ctrl-C to stop)", file, mode.name());
+    let mut last: Option<SystemTime> = None;
+    let mut runs = 0usize;
+    loop {
+        let modified = fs::metadata(&file).and_then(|m| m.modified()).ok();
+        if modified != last {
+            last = modified;
+            if let Ok(text) = fs::read_to_string(&file) {
+                let out = compress_with_mode(&text, mode);
+                report_savings("watch", &text, &out);
+                if flag_value(args, "-o").is_some() || has_flag(args, "--copy") {
+                    write_output(args, cfg, &out);
+                } else {
+                    print!("{}", out);
+                    let _ = io::stdout().flush();
+                }
+                runs += 1;
+                if max_runs.map(|m| runs >= m).unwrap_or(false) {
+                    return;
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(interval));
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let command = args.first().map(|s| s.as_str()).unwrap_or("help");
     let rest: Vec<String> = args.iter().skip(1).cloned().collect();
+    let cfg = load_config(&rest);
+    let mode = mode_of(&rest, &cfg);
 
     match command {
         "compress" => {
             let text = read_input(&rest);
-            let compressed = compress(&text);
-            let report = analyze(&text);
-            eprintln!(
-                "clsaver: ~{} -> ~{} tokens (saved ~{}, {:.1}%)",
-                report.original_tokens,
-                report.compressed_tokens,
-                report.saved_tokens,
-                report.saved_percent
-            );
-            write_output(&rest, &compressed);
+            // Auto-specialise: JSON and logs compress far better their own way.
+            let out = if has_flag(&rest, "--auto") {
+                if let Ok(j) = compact_json(text.trim(), mode) {
+                    j
+                } else if text.lines().filter(|l| l.contains("ERROR") || l.contains("WARN")).count() >= 3 {
+                    dedup_logs(&text)
+                } else {
+                    compress_with_mode(&text, mode)
+                }
+            } else {
+                compress_with_mode(&text, mode)
+            };
+            report_savings(mode.name(), &text, &out);
+            write_output(&rest, &cfg, &out);
+        }
+        "code" => {
+            let text = read_input(&rest);
+            let lang = flag_value(&rest, "--lang").unwrap_or_default();
+            // Accept fenced input too.
+            let inner = if text.trim_start().starts_with("```") {
+                compress_with_mode(&text, Mode::Aggressive)
+            } else {
+                minify_code(&text, &lang)
+            };
+            report_savings("code", &text, &inner);
+            write_output(&rest, &cfg, &inner);
+        }
+        "logs" => {
+            let text = read_input(&rest);
+            let out = dedup_logs(&text);
+            report_savings("logs", &text, &out);
+            write_output(&rest, &cfg, &out);
+        }
+        "json" => {
+            let text = read_input(&rest);
+            match compact_json(text.trim(), mode) {
+                Ok(out) => {
+                    report_savings("json", &text, &out);
+                    write_output(&rest, &cfg, &out);
+                }
+                Err(e) => {
+                    eprintln!("clsaver: invalid JSON: {}", e);
+                    exit(1);
+                }
+            }
+        }
+        "diff" => {
+            let pos = positionals(&rest);
+            if pos.len() < 2 {
+                eprintln!("clsaver: usage: clsaver diff <old-file> <new-file>");
+                exit(1);
+            }
+            let old = fs::read_to_string(&pos[0]).unwrap_or_else(|e| {
+                eprintln!("clsaver: cannot read {}: {}", pos[0], e);
+                exit(1);
+            });
+            let new = fs::read_to_string(&pos[1]).unwrap_or_else(|e| {
+                eprintln!("clsaver: cannot read {}: {}", pos[1], e);
+                exit(1);
+            });
+            let out = diff_context(&old, &new, 1);
+            report_savings("diff vs full file", &new, &out);
+            write_output(&rest, &cfg, &out);
+        }
+        "cache" => {
+            let text = read_input(&rest);
+            write_output(&rest, &cfg, &cache_structure(&text));
         }
         "estimate" => {
             let text = read_input(&rest);
-            println!("~{} tokens ({} characters)", estimate_tokens(&text), text.chars().count());
+            let tokens = estimate_tokens(&text);
+            println!("~{} tokens ({} characters)", tokens, text.chars().count());
+            if let Some(m) = model_of(&rest, &cfg) {
+                println!(
+                    "Model {}: {:.1}% of ~{} context, {:.1}% of planning budget {}",
+                    m.name(),
+                    tokens as f64 * 100.0 / m.context_tokens() as f64,
+                    m.context_tokens(),
+                    tokens as f64 * 100.0 / m.planning_budget() as f64,
+                    m.planning_budget()
+                );
+            }
         }
         "analyze" => {
             let text = read_input(&rest);
             let report = analyze(&text);
+            let agg = compress_with_mode(&text, Mode::Aggressive);
+            let agg_tokens = estimate_tokens(&agg);
             println!("Original:   ~{} tokens ({} chars)", report.original_tokens, report.original_chars);
-            println!("Compressed: ~{} tokens ({} chars)", report.compressed_tokens, report.compressed_chars);
-            println!("Savings:    ~{} tokens ({:.1}%)", report.saved_tokens, report.saved_percent);
-            for warning in &report.warnings {
-                println!("Warning: {}", warning);
+            println!("Safe:       ~{} tokens (saved {:.1}%)", report.compressed_tokens, report.saved_percent);
+            println!(
+                "Aggressive: ~{} tokens (saved {:.1}%)",
+                agg_tokens,
+                pct_saved(report.original_tokens, agg_tokens)
+            );
+            for w in &report.warnings {
+                println!("Warning: {}", w);
             }
             if report.warnings.is_empty() {
                 println!("No warnings. This paste looks limit-friendly.");
@@ -186,16 +407,18 @@ fn main() {
         }
         "summarize" => {
             let text = read_input(&rest);
-            write_output(&rest, &summarize_prep(&text));
+            let out = summarize_smart(&text);
+            report_savings("summarize", &text, &out);
+            write_output(&rest, &cfg, &out);
         }
         "chunk" => {
             let text = read_input(&rest);
             let max_tokens = flag_value(&rest, "--max-tokens")
                 .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(4_000);
+                .unwrap_or(cfg.max_tokens);
             let chunks = chunk_text(&text, max_tokens);
             eprintln!(
-                "clsaver: split into {} chunk(s) of at most ~{} tokens. Send one at a time; ask Claude to wait for the next part.",
+                "clsaver: split into {} chunk(s) of at most ~{} tokens.",
                 chunks.len(),
                 max_tokens
             );
@@ -204,10 +427,57 @@ fn main() {
             for (i, chunk) in chunks.iter().enumerate() {
                 out.push_str(&format!("--- CHUNK {}/{} ---\n{}\n\n", i + 1, total, chunk));
             }
-            write_output(&rest, &out);
+            write_output(&rest, &cfg, &out);
         }
-        "budget" => budget_command(&rest),
+        "benchmark" | "bench" => {
+            let pos = positionals(&rest);
+            let start = Instant::now();
+            let rows: Vec<BenchRow> = if let Some(file) = pos.first() {
+                let text = fs::read_to_string(file).unwrap_or_else(|e| {
+                    eprintln!("clsaver: cannot read {}: {}", file, e);
+                    exit(1);
+                });
+                vec![benchmark_one(file, &text)]
+            } else {
+                benchmark_samples()
+                    .iter()
+                    .map(|(n, t)| benchmark_one(n, t))
+                    .collect()
+            };
+            print!("{}", format_benchmark(&rows));
+            println!("Time: {:.2}ms (local, zero deps)", start.elapsed().as_secs_f64() * 1000.0);
+        }
+        "watch" => watch_command(&rest, &cfg),
+        "config" => {
+            let action = positionals(&rest).first().cloned().unwrap_or_else(|| "show".into());
+            let path = flag_value(&rest, "--config").unwrap_or_else(|| ".clsaver.toml".into());
+            match action.as_str() {
+                "init" => {
+                    if Path::new(&path).exists() {
+                        eprintln!("clsaver: {} already exists", path);
+                        exit(1);
+                    }
+                    let cfg = Config {
+                        mode: Mode::Aggressive,
+                        model: Some(Model::Sonnet),
+                        ..Config::default()
+                    };
+                    fs::write(&path, cfg.to_file_text()).unwrap_or_else(|e| {
+                        eprintln!("clsaver: cannot write {}: {}", path, e);
+                        exit(1);
+                    });
+                    println!("Wrote {}", path);
+                }
+                "show" => print!("{}", cfg.to_file_text()),
+                other => {
+                    eprintln!("clsaver: unknown config action '{}' (init|show)", other);
+                    exit(1);
+                }
+            }
+        }
+        "budget" => budget_command(&rest, &cfg),
         "help" | "--help" | "-h" => print_help(),
+        "--version" | "-V" | "version" => println!("clsaver {}", env!("CARGO_PKG_VERSION")),
         other => {
             eprintln!("clsaver: unknown command '{}'\n", other);
             print_help();

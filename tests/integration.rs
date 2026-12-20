@@ -42,3 +42,15 @@ fn budget_file_roundtrip() {
     let restored = Budget::from_file_text(&budget.to_file_text()).unwrap();
     assert_eq!(restored.remaining(), 50_000 - 12_345);
 }
+
+#[test]
+fn v02_power_features_end_to_end() {
+    use claude_limit_saver::*;
+    let agg = compress_with_mode("Please basically fix this in order to ship.\n", Mode::Aggressive);
+    assert!(!agg.contains("basically"));
+    assert!(dedup_logs(&"2026-01-01 ERROR req 1 failed\n".repeat(10)).contains("[x10]"));
+    assert_eq!(compact_json("{\"a\": null, \"b\": 1}", Mode::Aggressive).unwrap().trim(), "{\"b\":1}");
+    assert!(diff_context("a\nb\n", "a\nc\n", 1).contains("+ c"));
+    assert!(cache_structure("# Instructions\nBe brief.\n# Question\nWhy?\n").contains("CACHEABLE"));
+    assert!(summarize_smart("We decided to use Rust in src/main.rs\nTODO: next step ship\n").contains("Decisions"));
+}

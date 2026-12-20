@@ -9,6 +9,9 @@
 
 use std::collections::HashSet;
 
+pub mod power;
+pub use power::*;
+
 /// Rough token estimate.
 ///
 /// Claude's real tokenizer is not public, so this uses the widely used

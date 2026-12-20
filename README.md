@@ -6,8 +6,10 @@
 [![GitHub stars](https://img.shields.io/github/stars/aaqilmohamedkt/claude-limit-saver.svg)](https://github.com/aaqilmohamedkt/claude-limit-saver/stargazers)
 
 **Make your Claude usage limit last longer.** A fast, local Rust CLI that
-compresses prompts and context, warns you before a huge paste burns your
-window, turns long chats into compact briefs, and tracks your token budget.
+compresses prompts and context (safe or aggressive), minifies code, deduplicates
+logs, compacts JSON, sends diff-only follow-ups, structures prompts for
+caching, warns before a huge paste burns your window, turns long chats into
+compact briefs, and tracks a model-aware token budget.
 
 No account. No API key. No network. No telemetry. Your text never leaves
 your machine.
@@ -24,13 +26,18 @@ duplicated, verbose prompt with a code block:
 ```text
 $ clsaver analyze examples/verbose-prompt.txt
 Original:   ~143 tokens (543 chars)
-Compressed: ~80 tokens (318 chars)
-Savings:    ~63 tokens (44.1%)
+Safe:       ~80 tokens (saved 44.1%)
+Aggressive: ~60 tokens (saved 58.0%)
 Warning: High redundancy: compression alone saves ~44% of tokens.
 ```
 
-**44% fewer tokens, same meaning** — and the fenced code block passes through
-byte-for-byte, never rewritten.
+**58% fewer tokens in aggressive mode** — safe mode keeps fenced code
+byte-for-byte; aggressive additionally strips code comments/blank lines
+(string-aware, semantics preserved).
+
+Built-in benchmark (`clsaver benchmark`): verbose prompt **83.9%** saved,
+error logs **98.2%**, pretty JSON **82.8%**, commented code **44.4%** —
+**87.8% total** across samples.
 
 If this saves your limit even once, a ⭐ helps other Claude users find it.
 
@@ -50,12 +57,22 @@ rewrites fenced code blocks.
 
 | Command | What it does |
 |---|---|
-| `clsaver compress` | Strip redundant whitespace/blank lines, deduplicate repeated lines, shorten verbose phrasing. Code blocks untouched. Reports tokens saved. |
-| `clsaver estimate` | Estimate tokens before you send. |
-| `clsaver analyze` | Savings report + warnings: huge paste, high redundancy, minified mega-lines. |
-| `clsaver summarize` | Extract headings, decisions, TODOs, errors, questions and a code inventory into a compact brief — paste the brief into a fresh chat instead of the whole history. |
+| `clsaver compress [--mode safe\|aggressive] [--auto]` | Safe: whitespace/dedup/verbose phrases, code untouched. Aggressive: + filler stripping and code minification. `--auto` detects JSON/logs. |
+| `clsaver code [--lang python]` | Code-aware minification: comments/blank lines removed, strings and indentation preserved. |
+| `clsaver logs` | Log/error deduplication: timestamps/ids normalized, repeats collapse to `[xN]`, stack traces trimmed. |
+| `clsaver json [--mode aggressive]` | JSON compaction; aggressive drops null/empty and truncates long strings/arrays with markers. |
+| `clsaver diff old new` | Diff-only context: send changed lines, not the whole file again. |
+| `clsaver cache` | Prompt-cache structure: stable prefix first, dynamic last, cacheable-token report. |
+| `clsaver estimate [--model opus]` | Token estimate with model context/budget context. |
+| `clsaver analyze` | Safe vs aggressive savings + huge-paste warnings. |
+| `clsaver summarize` | Smart brief: decisions, files, errors, next steps, questions, code inventory. |
 | `clsaver chunk` | Split a huge paste into safe, numbered chunks (`--max-tokens N`). |
-| `clsaver budget` | Track a token budget for your usage window; warns at 70% / 90% before you hit the wall mid-task. |
+| `clsaver benchmark [file]` | Savings benchmark on built-in samples or your file. |
+| `clsaver watch file -o out` | Re-compress automatically on every save. |
+| `clsaver config init\|show` | `.clsaver.toml` defaults: mode, model, max_tokens, copy. |
+| `clsaver budget --model haiku\|sonnet\|opus` | Model-aware planning budget; warns at 70% / 90%. |
+
+Input: file, stdin pipe, or `--clipboard`. Output: stdout, `-o file`, or `--copy`.
 
 ## Install
 
@@ -93,10 +110,19 @@ clsaver analyze big-log.txt
 # Split a huge file into 4000-token chunks
 clsaver chunk huge-file.txt --max-tokens 4000
 
-# Budget tracking for a usage window
-clsaver budget reset --limit 100000
+# Aggressive + clipboard, logs, JSON, diff, cache, watch
+clsaver compress prompt.txt --mode aggressive --copy
+cat big.log | clsaver logs
+clsaver json payload.json --mode aggressive
+clsaver diff old.rs new.rs
+clsaver cache prompt.md
+clsaver watch context.md -o context.min.md --mode aggressive
+clsaver benchmark
+
+# Model-aware budget tracking for a usage window
+clsaver budget reset --model sonnet
 clsaver budget record 8500
-clsaver budget show
+clsaver budget show --model sonnet
 ```
 
 ## How compression works
@@ -135,5 +161,5 @@ MIT © Aaqil Mohamed. See [LICENSE](LICENSE).
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). Ideas welcome: more safe phrase
-replacements, smarter brief extraction, shell completions, a clipboard mode.
+See [CONTRIBUTING.md](CONTRIBUTING.md). Ideas welcome: more safe phrase replacements, shell completions, more
+log formats, Windows clipboard polish.

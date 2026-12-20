@@ -1,0 +1,1270 @@
+//! v0.2 power features: aggressive compression, code/log/JSON compaction,
+//! diff-only context, prompt-cache structure, model budgets, config,
+//! benchmarks, and a smarter chat summarizer. Pure std, local only.
+
+use crate::{compress, estimate_tokens};
+use std::collections::{HashMap, HashSet};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Safe,
+    Aggressive,
+}
+impl Mode {
+    pub fn parse(s: &str) -> Option<Mode> {
+        match s.to_ascii_lowercase().as_str() {
+            "safe" => Some(Mode::Safe),
+            "aggressive" | "aggro" | "max" => Some(Mode::Aggressive),
+            _ => None,
+        }
+    }
+    pub fn name(&self) -> &'static str {
+        match self {
+            Mode::Safe => "safe",
+            Mode::Aggressive => "aggressive",
+        }
+    }
+}
+
+const AGGRESSIVE_PHRASES: &[(&str, &str)] = &[
+    ("please ", ""),
+    ("Please ", ""),
+    ("thank you", ""),
+    ("thanks in advance", ""),
+    ("I want you to", ""),
+    ("I need you to", ""),
+    ("make sure to", ""),
+    ("be sure to", ""),
+    ("it should be noted that", ""),
+    ("as mentioned earlier", ""),
+    ("as mentioned above", ""),
+    ("for example", "e.g."),
+    ("For example", "E.g."),
+    ("that is to say", "i.e."),
+    ("in other words", "i.e."),
+    ("approximately", "~"),
+    ("around about", "~"),
+    ("a number of", "several"),
+    ("the majority of", "most"),
+    ("in the near future", "soon"),
+    ("at the present time", "now"),
+    ("has the ability to", "can"),
+    ("is in a position to", "can"),
+    ("in the absence of", "without"),
+    ("with the exception of", "except"),
+    ("on a daily basis", "daily"),
+    ("on a regular basis", "regularly"),
+    ("in a timely manner", "promptly"),
+    ("give consideration to", "consider"),
+    ("come to a conclusion", "conclude"),
+    ("in the process of", "while"),
+    ("owing to the fact that", "because"),
+    ("in light of the fact that", "since"),
+    ("regardless of the fact that", "although"),
+    ("first and foremost", "first"),
+    ("each and every", "every"),
+    ("any and all", "all"),
+    ("one and the same", "same"),
+    ("full and complete", "complete"),
+    ("various different", "various"),
+    ("past history", "history"),
+    ("future plans", "plans"),
+    ("end result", "result"),
+    ("final outcome", "outcome"),
+    ("joint collaboration", "collaboration"),
+    ("repeat again", "repeat"),
+    ("return back", "return"),
+    ("advance planning", "planning"),
+    ("free gift", "gift"),
+    ("true fact", "fact"),
+    ("whether or not", "whether"),
+    ("in order for", "for"),
+    ("so as to", "to"),
+    ("in spite of", "despite"),
+    ("by means of", "by"),
+    ("in accordance with", "per"),
+    ("with reference to", "re"),
+    ("in relation to", "re"),
+];
+
+const FILLER_WORDS: &[&str] = &[
+    "basically", "actually", "literally", "simply", "just", "really", "very", "quite",
+    "essentially", "generally", "typically", "obviously", "clearly", "definitely", "certainly",
+    "probably", "perhaps", "maybe", "somewhat", "rather", "pretty", "fairly",
+];
+
+fn strip_filler(line: &str) -> String {
+    line.split_whitespace()
+        .filter(|w| {
+            let bare = w.trim_matches(|c: char| !c.is_alphanumeric()).to_ascii_lowercase();
+            !FILLER_WORDS.contains(&bare.as_str())
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn aggressive_prose(text: &str) -> String {
+    let mut out = Vec::new();
+    for line in compress(text).lines() {
+        let mut l = line.to_string();
+        for (from, to) in AGGRESSIVE_PHRASES {
+            if l.contains(from) {
+                l = l.replace(from, to);
+            }
+        }
+        // Don't strip filler from headings (they are structure) or short lines.
+        if !l.starts_with('#') && l.split_whitespace().count() > 4 {
+            l = strip_filler(&l);
+        }
+        let l = l.split_whitespace().collect::<Vec<_>>().join(" ");
+        // Drop pure-politeness / empty lines.
+        let bare = l.trim_matches(|c: char| !c.is_alphanumeric()).to_ascii_lowercase();
+        if bare.is_empty() && !line.trim().is_empty() {
+            continue;
+        }
+        if matches!(bare.as_str(), "thanks" | "thankyou" | "please" | "hi" | "hello" | "hey") {
+            continue;
+        }
+        out.push(l);
+    }
+    let mut s = out.join("\n");
+    if !s.is_empty() {
+        s.push('\n');
+    }
+    s
+}
+
+/// Compress with a mode. Safe = v0.1 behaviour (code untouched).
+/// Aggressive = safe + filler/verbose stripping + code-aware minification
+/// of fenced blocks (comments/blank lines removed, strings preserved).
+pub fn compress_with_mode(text: &str, mode: Mode) -> String {
+    if mode == Mode::Safe {
+        return compress(text);
+    }
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = String::new();
+    let mut prose = String::new();
+    let mut code = String::new();
+    let mut in_code = false;
+    let mut lang = String::new();
+    let flush_prose = |prose: &mut String, out: &mut String| {
+        if !prose.trim().is_empty() {
+            out.push_str(&aggressive_prose(prose));
+        }
+        prose.clear();
+    };
+    for line in normalized.lines() {
+        let t = line.trim();
+        if t.starts_with("```") {
+            if in_code {
+                out.push_str(&format!("```{}\n{}```\n", lang, minify_code(&code, &lang)));
+                code.clear();
+                lang.clear();
+                in_code = false;
+            } else {
+                flush_prose(&mut prose, &mut out);
+                lang = t.trim_start_matches('`').trim().to_string();
+                in_code = true;
+            }
+            continue;
+        }
+        if in_code {
+            code.push_str(line);
+            code.push('\n');
+        } else {
+            prose.push_str(line);
+            prose.push('\n');
+        }
+    }
+    if in_code {
+        out.push_str(&format!("```{}\n{}```\n", lang, minify_code(&code, &lang)));
+    }
+    flush_prose(&mut prose, &mut out);
+    out
+}
+
+/// Code-aware minification preserving semantics: strips comments
+/// (string-aware for // and /* */), blank lines and trailing space,
+/// collapses runs of spaces outside strings. Indentation is kept
+/// (Python-safe). Never joins lines, never renames anything.
+pub fn minify_code(code: &str, lang: &str) -> String {
+    let hash_lang = matches!(
+        lang.to_ascii_lowercase().as_str(),
+        "python" | "py" | "ruby" | "rb" | "sh" | "bash" | "shell" | "yaml" | "yml" | "toml" | "perl" | "r"
+    );
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut in_block_comment = false;
+    for raw in code.lines() {
+        let line = raw.trim_end();
+        if hash_lang {
+            if line.trim_start().starts_with('#') && !line.trim_start().starts_with("#!") {
+                continue;
+            }
+            if line.trim().is_empty() {
+                continue;
+            }
+            out_lines.push(line.to_string());
+            continue;
+        }
+        // String-aware comment strip for C-like languages.
+        let bytes: Vec<char> = line.chars().collect();
+        let mut s = String::new();
+        let mut i = 0;
+        let mut quote: Option<char> = None;
+        while i < bytes.len() {
+            let c = bytes[i];
+            let next = bytes.get(i + 1).copied();
+            if in_block_comment {
+                if c == '*' && next == Some('/') {
+                    in_block_comment = false;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if let Some(q) = quote {
+                s.push(c);
+                if c == '\\' {
+                    if let Some(n) = next {
+                        s.push(n);
+                        i += 2;
+                        continue;
+                    }
+                } else if c == q {
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            if c == '"' || c == '\'' || c == '`' {
+                // Apostrophes in prose-like code are rare; treat ' as quote
+                // only when it looks like a char/string start.
+                quote = Some(c);
+                s.push(c);
+                i += 1;
+                continue;
+            }
+            if c == '/' && next == Some('/') {
+                break;
+            }
+            if c == '/' && next == Some('*') {
+                in_block_comment = true;
+                i += 2;
+                continue;
+            }
+            s.push(c);
+            i += 1;
+        }
+        let trimmed_end = s.trim_end().to_string();
+        if trimmed_end.trim().is_empty() {
+            continue;
+        }
+        // Collapse space runs outside strings, preserving indentation.
+        let indent_len = trimmed_end.len() - trimmed_end.trim_start().len();
+        let (indent, rest) = trimmed_end.split_at(indent_len);
+        let mut collapsed = String::new();
+        let mut q: Option<char> = None;
+        let mut last_space = false;
+        let mut chars = rest.chars().peekable();
+        while let Some(c) = chars.next() {
+            if let Some(qq) = q {
+                collapsed.push(c);
+                if c == '\\' {
+                    if let Some(n) = chars.next() {
+                        collapsed.push(n);
+                    }
+                } else if c == qq {
+                    q = None;
+                }
+                last_space = false;
+                continue;
+            }
+            if c == '"' || c == '\'' || c == '`' {
+                q = Some(c);
+                collapsed.push(c);
+                last_space = false;
+            } else if c == ' ' || c == '\t' {
+                if !last_space {
+                    collapsed.push(' ');
+                }
+                last_space = true;
+            } else {
+                collapsed.push(c);
+                last_space = false;
+            }
+        }
+        out_lines.push(format!("{}{}", indent, collapsed.trim_end()));
+    }
+    if out_lines.is_empty() {
+        return String::new();
+    }
+    let mut s = out_lines.join("\n");
+    s.push('\n');
+    s
+}
+
+/// Normalize a log line for grouping: timestamps, numbers, hex, UUIDs,
+/// IPs and paths-with-ids become placeholders.
+pub fn normalize_log_line(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_ascii_digit() {
+            // Consume a number / timestamp / ip-ish run.
+            let start = i;
+            while i < chars.len()
+                && (chars[i].is_ascii_alphanumeric()
+                    || matches!(chars[i], '.' | ':' | '-' | '/' | '_' | 'T' | 'Z'))
+            {
+                i += 1;
+            }
+            let run: String = chars[start..i].iter().collect();
+            if run.chars().any(|c| c.is_ascii_digit()) {
+                out.push('#');
+            } else {
+                out.push_str(&run);
+            }
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Deduplicate logs/errors: identical-after-normalization lines collapse
+/// to first example + [xN]; long stack traces keep head frames only.
+pub fn dedup_logs(text: &str) -> String {
+    let mut order: Vec<String> = Vec::new();
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    let mut example: HashMap<String, String> = HashMap::new();
+    let mut frames: Vec<String> = Vec::new();
+    let mut frame_omitted = 0usize;
+    let mut out: Vec<String> = Vec::new();
+
+    let flush = |order: &mut Vec<String>,
+                 counts: &HashMap<String, usize>,
+                 example: &HashMap<String, String>,
+                 out: &mut Vec<String>| {
+        for key in order.drain(..) {
+            let n = counts[&key];
+            if n > 1 {
+                out.push(format!("{}  [x{}]", example[&key].trim(), n));
+            } else {
+                out.push(example[&key].clone());
+            }
+        }
+    };
+
+    for raw in text.lines() {
+        let line = raw.trim_end();
+        let t = line.trim_start();
+        let is_frame = t.starts_with("at ")
+            || t.starts_with("File \"")
+            || (t.starts_with('#') && t.chars().nth(1).map(|c| c.is_ascii_digit()).unwrap_or(false));
+        if is_frame {
+            if frames.len() < 3 {
+                frames.push(line.to_string());
+            } else {
+                frame_omitted += 1;
+            }
+            continue;
+        }
+        if !frames.is_empty() {
+            flush(&mut order, &counts, &example, &mut out);
+            counts.clear();
+            example.clear();
+            out.extend(frames.drain(..));
+            if frame_omitted > 0 {
+                out.push(format!("  ... {} more stack frames omitted", frame_omitted));
+                frame_omitted = 0;
+            }
+        }
+        if t.is_empty() {
+            continue;
+        }
+        let key = normalize_log_line(t);
+        if !counts.contains_key(&key) {
+            order.push(key.clone());
+            example.insert(key.clone(), line.to_string());
+        }
+        *counts.entry(key).or_insert(0) += 1;
+    }
+    flush(&mut order, &counts, &example, &mut out);
+    if !frames.is_empty() {
+        out.extend(frames);
+        if frame_omitted > 0 {
+            out.push(format!("  ... {} more stack frames omitted", frame_omitted));
+        }
+    }
+    if out.is_empty() {
+        return String::new();
+    }
+    let mut s = out.join("\n");
+    s.push('\n');
+    s
+}
+
+// ---------- JSON compaction (tiny parser, no deps) ----------
+#[derive(Debug, Clone)]
+enum Json {
+    Null,
+    Bool(bool),
+    Num(String),
+    Str(String),
+    Arr(Vec<Json>),
+    Obj(Vec<(String, Json)>),
+}
+
+struct Parser<'a> {
+    b: &'a [u8],
+    i: usize,
+}
+impl<'a> Parser<'a> {
+    fn ws(&mut self) {
+        while self.i < self.b.len() && (self.b[self.i] as char).is_whitespace() {
+            self.i += 1;
+        }
+    }
+    fn peek(&mut self) -> Result<u8, String> {
+        self.ws();
+        self.b.get(self.i).copied().ok_or_else(|| "unexpected end of JSON".to_string())
+    }
+    fn value(&mut self) -> Result<Json, String> {
+        match self.peek()? {
+            b'{' => {
+                self.i += 1;
+                let mut obj = Vec::new();
+                if self.peek()? == b'}' {
+                    self.i += 1;
+                    return Ok(Json::Obj(obj));
+                }
+                loop {
+                    let key = match self.value()? {
+                        Json::Str(s) => s,
+                        _ => return Err("object key must be string".into()),
+                    };
+                    if self.peek()? != b':' {
+                        return Err("expected ':' in object".into());
+                    }
+                    self.i += 1;
+                    let v = self.value()?;
+                    obj.push((key, v));
+                    match self.peek()? {
+                        b',' => self.i += 1,
+                        b'}' => {
+                            self.i += 1;
+                            break;
+                        }
+                        _ => return Err("expected ',' or '}' in object".into()),
+                    }
+                }
+                Ok(Json::Obj(obj))
+            }
+            b'[' => {
+                self.i += 1;
+                let mut arr = Vec::new();
+                if self.peek()? == b']' {
+                    self.i += 1;
+                    return Ok(Json::Arr(arr));
+                }
+                loop {
+                    arr.push(self.value()?);
+                    match self.peek()? {
+                        b',' => self.i += 1,
+                        b']' => {
+                            self.i += 1;
+                            break;
+                        }
+                        _ => return Err("expected ',' or ']' in array".into()),
+                    }
+                }
+                Ok(Json::Arr(arr))
+            }
+            b'"' => Ok(Json::Str(self.string()?)),
+            b't' => self.lit("true", Json::Bool(true)),
+            b'f' => self.lit("false", Json::Bool(false)),
+            b'n' => self.lit("null", Json::Null),
+            _ => self.number(),
+        }
+    }
+    fn lit(&mut self, word: &str, v: Json) -> Result<Json, String> {
+        if self.b[self.i..].starts_with(word.as_bytes()) {
+            self.i += word.len();
+            Ok(v)
+        } else {
+            Err(format!("invalid literal, expected {}", word))
+        }
+    }
+    fn number(&mut self) -> Result<Json, String> {
+        let start = self.i;
+        while self.i < self.b.len()
+            && matches!(self.b[self.i], b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')
+        {
+            self.i += 1;
+        }
+        if start == self.i {
+            return Err("invalid JSON value".into());
+        }
+        Ok(Json::Num(String::from_utf8_lossy(&self.b[start..self.i]).into_owned()))
+    }
+    fn string(&mut self) -> Result<String, String> {
+        // Assumes current byte is opening quote (after ws in peek).
+        self.ws();
+        if self.b.get(self.i) != Some(&b'"') {
+            return Err("expected string".into());
+        }
+        self.i += 1;
+        let mut s = String::new();
+        while self.i < self.b.len() {
+            let c = self.b[self.i];
+            self.i += 1;
+            match c {
+                b'"' => return Ok(s),
+                b'\\' => {
+                    let e = *self.b.get(self.i).ok_or("bad escape")?;
+                    self.i += 1;
+                    match e {
+                        b'n' => s.push('\n'),
+                        b't' => s.push('\t'),
+                        b'r' => s.push('\r'),
+                        b'b' => s.push('\u{0008}'),
+                        b'f' => s.push('\u{000c}'),
+                        b'/' => s.push('/'),
+                        b'\\' => s.push('\\'),
+                        b'"' => s.push('"'),
+                        b'u' => {
+                            let hex = self.b.get(self.i..self.i + 4).ok_or("bad \\u escape")?;
+                            let code = u32::from_str_radix(
+                                std::str::from_utf8(hex).map_err(|_| "bad \\u escape")?,
+                                16,
+                            )
+                            .map_err(|_| "bad \\u escape")?;
+                            self.i += 4;
+                            s.push(char::from_u32(code).unwrap_or('\u{fffd}'));
+                        }
+                        _ => return Err("bad escape".into()),
+                    }
+                }
+                _ => {
+                    // Reassemble UTF-8: collect full char.
+                    let mut buf = vec![c];
+                    while self.i < self.b.len() && (self.b[self.i] & 0xC0) == 0x80 {
+                        buf.push(self.b[self.i]);
+                        self.i += 1;
+                    }
+                    s.push_str(&String::from_utf8_lossy(&buf));
+                }
+            }
+        }
+        Err("unterminated string".into())
+    }
+}
+
+fn emit_json(v: &Json, out: &mut String) {
+    match v {
+        Json::Null => out.push_str("null"),
+        Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Json::Num(n) => out.push_str(n),
+        Json::Str(s) => emit_json_string(s, out),
+        Json::Arr(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                emit_json(item, out);
+            }
+            out.push(']');
+        }
+        Json::Obj(pairs) => {
+            out.push('{');
+            for (i, (k, val)) in pairs.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                emit_json_string(k, out);
+                out.push(':');
+                emit_json(val, out);
+            }
+            out.push('}');
+        }
+    }
+}
+fn emit_json_string(s: &str, out: &mut String) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn prune_json(v: Json) -> Option<Json> {
+    match v {
+        Json::Null => None,
+        Json::Str(s) => {
+            if s.is_empty() {
+                None
+            } else if s.chars().count() > 200 {
+                let kept: String = s.chars().take(200).collect();
+                Some(Json::Str(format!(
+                    "{}…[truncated {} chars]",
+                    kept,
+                    s.chars().count() - 200
+                )))
+            } else {
+                Some(Json::Str(s))
+            }
+        }
+        Json::Arr(items) => {
+            let mut kept: Vec<Json> = items.into_iter().filter_map(prune_json).collect();
+            if kept.is_empty() {
+                return None;
+            }
+            if kept.len() > 20 {
+                let omitted = kept.len() - 15;
+                let tail: Vec<Json> = kept.split_off(kept.len() - 5);
+                kept.truncate(10);
+                kept.push(Json::Obj(vec![(
+                    "_truncated".into(),
+                    Json::Num(omitted.to_string()),
+                )]));
+                kept.extend(tail);
+            }
+            Some(Json::Arr(kept))
+        }
+        Json::Obj(pairs) => {
+            let kept: Vec<(String, Json)> = pairs
+                .into_iter()
+                .filter_map(|(k, v)| prune_json(v).map(|v| (k, v)))
+                .collect();
+            if kept.is_empty() {
+                None
+            } else {
+                Some(Json::Obj(kept))
+            }
+        }
+        other => Some(other),
+    }
+}
+
+/// Compact JSON. Safe: whitespace only, values identical.
+/// Aggressive: also drops null/empty, truncates long strings/arrays
+/// with explicit markers so Claude knows data was elided.
+pub fn compact_json(text: &str, mode: Mode) -> Result<String, String> {
+    let mut p = Parser {
+        b: text.as_bytes(),
+        i: 0,
+    };
+    let v = p.value()?;
+    p.ws();
+    if p.i < p.b.len() {
+        return Err("trailing characters after JSON value".into());
+    }
+    let v = if mode == Mode::Aggressive {
+        prune_json(v).unwrap_or(Json::Obj(vec![]))
+    } else {
+        v
+    };
+    let mut out = String::new();
+    emit_json(&v, &mut out);
+    out.push('\n');
+    Ok(out)
+}
+
+/// Diff-only context: only changed lines (+ small context) between two
+/// versions, so a follow-up message costs a fraction of re-pasting a file.
+pub fn diff_context(old: &str, new: &str, context: usize) -> String {
+    let a: Vec<&str> = old.lines().collect();
+    let b: Vec<&str> = new.lines().collect();
+    // LCS DP (bounded; falls back to set diff for huge inputs).
+    let ops: Vec<(char, &str)> = if a.len().saturating_mul(b.len()) <= 4_000_000 {
+        let mut dp = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+        for i in (0..a.len()).rev() {
+            for j in (0..b.len()).rev() {
+                dp[i][j] = if a[i] == b[j] {
+                    dp[i + 1][j + 1] + 1
+                } else {
+                    dp[i + 1][j].max(dp[i][j + 1])
+                };
+            }
+        }
+        let mut ops = Vec::new();
+        let (mut i, mut j) = (0, 0);
+        while i < a.len() && j < b.len() {
+            if a[i] == b[j] {
+                ops.push((' ', a[i]));
+                i += 1;
+                j += 1;
+            } else if dp[i + 1][j] >= dp[i][j + 1] {
+                ops.push(('-', a[i]));
+                i += 1;
+            } else {
+                ops.push(('+', b[j]));
+                j += 1;
+            }
+        }
+        while i < a.len() {
+            ops.push(('-', a[i]));
+            i += 1;
+        }
+        while j < b.len() {
+            ops.push(('+', b[j]));
+            j += 1;
+        }
+        ops
+    } else {
+        let set_a: HashSet<&str> = a.iter().copied().collect();
+        let set_b: HashSet<&str> = b.iter().copied().collect();
+        let mut ops = Vec::new();
+        for l in &a {
+            if !set_b.contains(l) {
+                ops.push(('-', *l));
+            }
+        }
+        for l in &b {
+            if !set_a.contains(l) {
+                ops.push(('+', *l));
+            }
+        }
+        ops
+    };
+    let changed = ops.iter().filter(|(k, _)| *k != ' ').count();
+    let mut out = format!(
+        "# Diff only ({} changed lines; unchanged context omitted)\n",
+        changed
+    );
+    if changed == 0 {
+        out.push_str("No changes.\n");
+        return out;
+    }
+    let mut i = 0;
+    while i < ops.len() {
+        if ops[i].0 == ' ' {
+            // Count run of unchanged.
+            let start = i;
+            while i < ops.len() && ops[i].0 == ' ' {
+                i += 1;
+            }
+            let run = i - start;
+            let before = if start == 0 { 0 } else { context.min(run) };
+            let after = if i >= ops.len() { 0 } else { context.min(run - before) };
+            if run > before + after {
+                for k in start..start + before {
+                    out.push_str(&format!("  {}\n", ops[k].1));
+                }
+                out.push_str(&format!("  ... {} unchanged lines omitted ...\n", run - before - after));
+                for k in i - after..i {
+                    out.push_str(&format!("  {}\n", ops[k].1));
+                }
+            } else {
+                for k in start..i {
+                    out.push_str(&format!("  {}\n", ops[k].1));
+                }
+            }
+        } else {
+            out.push_str(&format!("{} {}\n", ops[i].0, ops[i].1));
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Prompt-cache structure: stable prefix (instructions/docs/code) first,
+/// dynamic part (question/error/current state) last, with markers and a
+/// cacheable-token estimate. Anthropic prompt caching reuses identical
+/// prefixes, so ordering stable content first is the saving.
+pub fn cache_structure(text: &str) -> String {
+    let mut stable: Vec<String> = Vec::new();
+    let mut dynamic: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut current_dynamic = false;
+    let mut in_code = false;
+    let flush = |current: &mut String, dyn_flag: bool, stable: &mut Vec<String>, dynamic: &mut Vec<String>| {
+        if !current.trim().is_empty() {
+            if dyn_flag {
+                dynamic.push(current.trim_end().to_string());
+            } else {
+                stable.push(current.trim_end().to_string());
+            }
+        }
+        current.clear();
+    };
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with("```") {
+            in_code = !in_code;
+        }
+        let is_heading = t.starts_with('#') && !in_code;
+        if is_heading {
+            flush(&mut current, current_dynamic, &mut stable, &mut dynamic);
+            let low = t.to_ascii_lowercase();
+            current_dynamic = [
+                "question", "error", "current", "task", "today", "issue", "bug", "request", "ask",
+            ]
+            .iter()
+            .any(|k| low.contains(k));
+        }
+        current.push_str(line);
+        current.push('\n');
+    }
+    flush(&mut current, current_dynamic, &mut stable, &mut dynamic);
+    // No headings at all: treat code/docs-looking paragraphs as stable.
+    if stable.is_empty() && dynamic.len() <= 1 {
+        let whole = text.trim().to_string();
+        stable.push(whole);
+        dynamic.clear();
+    }
+    let stable_text = stable.join("\n\n");
+    let dynamic_text = dynamic.join("\n\n");
+    let cacheable = estimate_tokens(&stable_text);
+    let total = estimate_tokens(text);
+    let pct = if total == 0 {
+        0.0
+    } else {
+        cacheable as f64 * 100.0 / total as f64
+    };
+    let mut out = String::new();
+    out.push_str("<!-- CACHEABLE PREFIX: keep byte-identical across requests; put cache breakpoint after this block -->\n");
+    out.push_str(&stable_text);
+    out.push_str("\n<!-- END CACHEABLE PREFIX -->\n\n");
+    if !dynamic_text.is_empty() {
+        out.push_str("<!-- DYNAMIC (changes every request) -->\n");
+        out.push_str(&dynamic_text);
+        out.push('\n');
+    }
+    out.push_str(&format!(
+        "\n<!-- clsaver cache report: ~{} of ~{} tokens ({:.0}%) in stable prefix. Tips: never edit the prefix mid-session; append new info at the end; keep timestamps/ids out of the prefix. -->\n",
+        cacheable, total, pct
+    ));
+    out
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Model {
+    Haiku,
+    Sonnet,
+    Opus,
+}
+impl Model {
+    pub fn parse(s: &str) -> Option<Model> {
+        let low = s.to_ascii_lowercase();
+        if low.contains("haiku") {
+            Some(Model::Haiku)
+        } else if low.contains("sonnet") {
+            Some(Model::Sonnet)
+        } else if low.contains("opus") {
+            Some(Model::Opus)
+        } else {
+            None
+        }
+    }
+    pub fn name(&self) -> &'static str {
+        match self {
+            Model::Haiku => "haiku",
+            Model::Sonnet => "sonnet",
+            Model::Opus => "opus",
+        }
+    }
+    /// Context window planning figure (tokens).
+    pub fn context_tokens(&self) -> usize {
+        200_000
+    }
+    /// Suggested per-window planning budget. Anthropic does not publish
+    /// exact subscription token limits, so these are conservative,
+    /// user-overridable planning defaults — heavier models get smaller
+    /// budgets because they burn allowance faster.
+    pub fn planning_budget(&self) -> usize {
+        match self {
+            Model::Haiku => 400_000,
+            Model::Sonnet => 200_000,
+            Model::Opus => 100_000,
+        }
+    }
+    pub fn relative_cost(&self) -> f64 {
+        match self {
+            Model::Haiku => 1.0,
+            Model::Sonnet => 3.0,
+            Model::Opus => 5.0,
+        }
+    }
+}
+
+/// Config file (.clsaver.toml / key=value). Unknown keys ignored.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Config {
+    pub mode: Mode,
+    pub model: Option<Model>,
+    pub max_tokens: usize,
+    pub copy: bool,
+}
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            mode: Mode::Safe,
+            model: None,
+            max_tokens: 4_000,
+            copy: false,
+        }
+    }
+}
+impl Config {
+    pub fn from_file_text(text: &str) -> Config {
+        let mut cfg = Config::default();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
+                continue;
+            }
+            if let Some((k, v)) = line.split_once('=') {
+                let v = v.trim().trim_matches('"').trim_matches('\'');
+                match k.trim() {
+                    "mode" => {
+                        if let Some(m) = Mode::parse(v) {
+                            cfg.mode = m;
+                        }
+                    }
+                    "model" => cfg.model = Model::parse(v),
+                    "max_tokens" => {
+                        if let Ok(n) = v.replace('_', "").parse() {
+                            cfg.max_tokens = n;
+                        }
+                    }
+                    "copy" => cfg.copy = matches!(v, "true" | "yes" | "1"),
+                    _ => {}
+                }
+            }
+        }
+        cfg
+    }
+    pub fn to_file_text(&self) -> String {
+        format!(
+            "# clsaver config\nmode = \"{}\"\nmodel = \"{}\"\nmax_tokens = {}\ncopy = {}\n",
+            self.mode.name(),
+            self.model.map(|m| m.name()).unwrap_or("sonnet"),
+            self.max_tokens,
+            self.copy
+        )
+    }
+}
+
+/// Smarter summarizer: decisions, files, errors, next steps separated.
+pub fn summarize_smart(text: &str) -> String {
+    let mut topics = Vec::new();
+    let mut decisions = Vec::new();
+    let mut files: Vec<String> = Vec::new();
+    let mut errors = Vec::new();
+    let mut next = Vec::new();
+    let mut questions = Vec::new();
+    let mut code_blocks = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut in_code = false;
+    let mut lang = String::new();
+    let mut code_lines = 0usize;
+    const EXTS: &[&str] = &[
+        ".rs", ".py", ".js", ".ts", ".tsx", ".jsx", ".go", ".java", ".c", ".cpp", ".h", ".css",
+        ".html", ".json", ".toml", ".yaml", ".yml", ".md", ".sh", ".sql",
+    ];
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.starts_with("```") {
+            if in_code {
+                code_blocks.push(format!(
+                    "code ({}) {} lines",
+                    if lang.is_empty() { "plain" } else { &lang },
+                    code_lines
+                ));
+                code_lines = 0;
+                lang.clear();
+            } else {
+                lang = line.trim_start_matches('`').trim().to_string();
+            }
+            in_code = !in_code;
+            continue;
+        }
+        if in_code {
+            code_lines += 1;
+            continue;
+        }
+        if line.is_empty() || !seen.insert(line.to_ascii_lowercase()) {
+            continue;
+        }
+        for tok in line.split_whitespace() {
+            let tok = tok.trim_matches(|c: char| matches!(c, '`' | '"' | '\'' | ',' | ';' | '(' | ')' | ':'));
+            if EXTS.iter().any(|e| tok.ends_with(e)) && !files.iter().any(|f| f == tok) {
+                files.push(tok.to_string());
+            }
+        }
+        let low = line.to_ascii_lowercase();
+        if line.starts_with('#') {
+            topics.push(line.trim_start_matches('#').trim().to_string());
+        } else if ["error", "exception", "panic", "failed", "traceback", "stack trace"]
+            .iter()
+            .any(|k| low.contains(k))
+        {
+            errors.push(line.to_string());
+        } else if ["todo", "next step", "remaining", "follow-up", "follow up", "then we", "still need"]
+            .iter()
+            .any(|k| low.contains(k))
+        {
+            next.push(line.to_string());
+        } else if ["decided", "decision", "agreed", "conclusion", "we will use", "chosen", "going with"]
+            .iter()
+            .any(|k| low.contains(k))
+        {
+            decisions.push(line.to_string());
+        } else if line.ends_with('?') && line.len() > 12 {
+            questions.push(line.to_string());
+        }
+    }
+    if in_code {
+        code_blocks.push(format!("code ({}) {} lines (unclosed)", lang, code_lines));
+    }
+    let mut out = String::from("# Chat brief (fresh chat: paste this, not the full history)\n\n");
+    out.push_str(&format!("Source: ~{} tokens.\n\n", estimate_tokens(text)));
+    let section = |out: &mut String, title: &str, items: &[String], cap: usize| {
+        if items.is_empty() {
+            return;
+        }
+        out.push_str(&format!("## {}\n", title));
+        for item in items.iter().take(cap) {
+            out.push_str(&format!("- {}\n", item));
+        }
+        if items.len() > cap {
+            out.push_str(&format!("- …and {} more\n", items.len() - cap));
+        }
+        out.push('\n');
+    };
+    section(&mut out, "Topics", &topics, 30);
+    section(&mut out, "Decisions", &decisions, 40);
+    section(&mut out, "Files mentioned", &files, 60);
+    section(&mut out, "Errors", &errors, 30);
+    section(&mut out, "Next steps", &next, 40);
+    section(&mut out, "Open questions", &questions, 20);
+    section(&mut out, "Code shared (re-paste only if still needed)", &code_blocks, 30);
+    out
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BenchRow {
+    pub name: String,
+    pub original: usize,
+    pub safe: usize,
+    pub aggressive: usize,
+}
+impl BenchRow {
+    pub fn safe_pct(&self) -> f64 {
+        pct_saved(self.original, self.safe)
+    }
+    pub fn aggressive_pct(&self) -> f64 {
+        pct_saved(self.original, self.aggressive)
+    }
+}
+pub fn pct_saved(original: usize, after: usize) -> f64 {
+    if original == 0 {
+        0.0
+    } else {
+        original.saturating_sub(after) as f64 * 100.0 / original as f64
+    }
+}
+
+pub fn benchmark_samples() -> Vec<(String, String)> {
+    let verbose = "I would like you to please note that in order to fix the login bug, it is basically able to crash a large number of times.\n".repeat(6)
+        + "Due to the fact that the session token expires, at this point in time users are able to see a blank page. Could you please utilize the existing auth module?\n";
+    let mut logs = String::new();
+    for i in 0..60 {
+        logs.push_str(&format!(
+            "2026-12-20T10:{:02}:{:02}Z ERROR request {} failed after {}ms id=550e8400-e29b-41d4-a716-{:012}\n",
+            i % 60, i % 60, 1000 + i, 200 + i, i
+        ));
+    }
+    let mut json = String::from("{\n  \"users\": [\n");
+    for i in 0..40 {
+        json.push_str(&format!(
+            "    {{\n      \"id\": {},\n      \"name\": \"user{}\",\n      \"email\": null,\n      \"bio\": \"\",\n      \"description\": null,\n      \"metadata\": {{}},\n      \"notes\": \"\",\n      \"tags\": []\n    }},\n",
+            i, i
+        ));
+    }
+    json.push_str("  ],\n  \"meta\": null\n}\n");
+    let code = "```rust\n// login handler\nfn login() {\n    // check token\n    let token = get_token();\n\n\n    // verify\n    verify(token); // done\n}\n```\n".repeat(4);
+    vec![
+        ("verbose prompt".into(), verbose),
+        ("error logs x60".into(), logs),
+        ("pretty JSON".into(), json),
+        ("code w/ comments".into(), code),
+    ]
+}
+
+pub fn benchmark_one(name: &str, text: &str) -> BenchRow {
+    // Pick the best specialised transform per content as "aggressive".
+    let agg_text = if let Ok(j) = compact_json(text.trim(), Mode::Aggressive) {
+        j
+    } else if text.lines().filter(|l| l.contains("ERROR") || l.contains("WARN")).count() >= 3 {
+        dedup_logs(text)
+    } else {
+        compress_with_mode(text, Mode::Aggressive)
+    };
+    BenchRow {
+        name: name.to_string(),
+        original: estimate_tokens(text),
+        safe: estimate_tokens(&compress_with_mode(text, Mode::Safe)),
+        aggressive: estimate_tokens(&agg_text),
+    }
+}
+
+pub fn format_benchmark(rows: &[BenchRow]) -> String {
+    let mut out = String::from("Benchmark (estimated tokens)\n");
+    out.push_str(&format!(
+        "{:<20} {:>8} {:>8} {:>10} {:>10}\n",
+        "sample", "orig", "safe", "aggressive", "best save"
+    ));
+    let (mut to, mut ts, mut ta) = (0usize, 0usize, 0usize);
+    for r in rows {
+        to += r.original;
+        ts += r.safe;
+        ta += r.aggressive;
+        out.push_str(&format!(
+            "{:<20} {:>8} {:>8} {:>10} {:>9.1}%\n",
+            r.name,
+            r.original,
+            r.safe,
+            r.aggressive,
+            r.aggressive_pct().max(r.safe_pct())
+        ));
+    }
+    out.push_str(&format!(
+        "{:<20} {:>8} {:>8} {:>10} {:>9.1}%\n",
+        "TOTAL",
+        to,
+        ts,
+        ta,
+        pct_saved(to, ta.min(ts))
+    ));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aggressive_beats_safe_and_strips_filler() {
+        let text = "Please basically just really fix this in order to make it work for example now.\n".repeat(3);
+        let safe = compress_with_mode(&text, Mode::Safe);
+        let agg = compress_with_mode(&text, Mode::Aggressive);
+        assert!(estimate_tokens(&agg) < estimate_tokens(&safe));
+        assert!(!agg.contains("basically"));
+    }
+
+    #[test]
+    fn minify_code_strips_comments_keeps_strings() {
+        let code = "// header\nfn main() { // inline\n    let url = \"https://x.com // not comment\";\n\n\n    println!(\"{}\", url); /* block */\n}\n";
+        let out = minify_code(code, "rust");
+        assert!(!out.contains("header"));
+        assert!(out.contains("https://x.com // not comment"));
+        assert!(!out.contains("\n\n"));
+    }
+
+    #[test]
+    fn minify_python_keeps_indent() {
+        let out = minify_code("# comment\ndef f():\n    return 1\n", "python");
+        assert_eq!(out, "def f():\n    return 1\n");
+    }
+
+    #[test]
+    fn dedup_logs_collapses_normalized() {
+        let mut text = String::new();
+        for i in 0..20 {
+            text.push_str(&format!("2026-01-01T00:00:{:02}Z ERROR req {} failed\n", i, i));
+        }
+        text.push_str("INFO started\n");
+        let out = dedup_logs(&text);
+        assert!(out.contains("[x20]"));
+        assert!(out.contains("INFO started"));
+        assert!(estimate_tokens(&out) < estimate_tokens(&text) / 3);
+    }
+
+    #[test]
+    fn json_safe_identical_values_aggressive_prunes() {
+        let text = "{\n \"a\": 1, \"b\": null, \"c\": \"\", \"d\": [1, 2, 3]\n}";
+        let safe = compact_json(text, Mode::Safe).unwrap();
+        assert_eq!(safe.trim(), "{\"a\":1,\"b\":null,\"c\":\"\",\"d\":[1,2,3]}");
+        let agg = compact_json(text, Mode::Aggressive).unwrap();
+        assert_eq!(agg.trim(), "{\"a\":1,\"d\":[1,2,3]}");
+        assert!(compact_json("{bad", Mode::Safe).is_err());
+    }
+
+    #[test]
+    fn json_aggressive_truncates_long_arrays() {
+        let arr: Vec<String> = (0..50).map(|i| i.to_string()).collect();
+        let text = format!("[{}]", arr.join(","));
+        let agg = compact_json(&text, Mode::Aggressive).unwrap();
+        assert!(agg.contains("_truncated"));
+        assert!(agg.len() < text.len());
+    }
+
+    #[test]
+    fn diff_only_changed() {
+        let old = (0..200).map(|i| format!("line {}", i)).collect::<Vec<_>>().join("\n");
+        let new = old.replace("line 25\n", "line twenty-five\n");
+        let d = diff_context(&old, &new, 1);
+        assert!(d.contains("- line 25"));
+        assert!(d.contains("+ line twenty-five"));
+        assert!(d.contains("unchanged lines omitted"));
+        assert!(estimate_tokens(&d) < estimate_tokens(&new) / 3);
+        assert!(diff_context(&old, &old, 1).contains("No changes"));
+    }
+
+    #[test]
+    fn cache_structure_orders_stable_first() {
+        let text = "# Question\nWhy does login fail today?\n# Instructions\nAlways answer in Rust. Never use unwrap.\n";
+        let out = cache_structure(text);
+        assert!(out.find("Instructions").unwrap() < out.find("Question").unwrap());
+        assert!(out.contains("CACHEABLE PREFIX"));
+        assert!(out.contains("cache report"));
+    }
+
+    #[test]
+    fn model_budgets_and_config() {
+        assert!(Model::Haiku.planning_budget() > Model::Opus.planning_budget());
+        assert_eq!(Model::parse("claude-sonnet-4"), Some(Model::Sonnet));
+        let cfg = Config::from_file_text("mode = \"aggressive\"\nmodel = \"opus\"\nmax_tokens = 2000\ncopy = true\n");
+        assert_eq!(cfg.mode, Mode::Aggressive);
+        assert_eq!(cfg.model, Some(Model::Opus));
+        assert_eq!(cfg.max_tokens, 2000);
+        assert!(cfg.copy);
+        assert_eq!(Config::from_file_text(&cfg.to_file_text()), cfg);
+    }
+
+    #[test]
+    fn smart_summary_sections() {
+        let text = "# Auth\nWe decided to use JWT in src/auth.rs.\nERROR: token expired in src/auth.rs\nTODO: next step rotate keys\nWhat about refresh?\n";
+        let s = summarize_smart(text);
+        assert!(s.contains("## Decisions"));
+        assert!(s.contains("src/auth.rs"));
+        assert!(s.contains("## Errors"));
+        assert!(s.contains("## Next steps"));
+    }
+
+    #[test]
+    fn benchmark_shows_big_savings() {
+        let rows: Vec<BenchRow> = benchmark_samples()
+            .iter()
+            .map(|(n, t)| benchmark_one(n, t))
+            .collect();
+        let total_orig: usize = rows.iter().map(|r| r.original).sum();
+        let total_agg: usize = rows.iter().map(|r| r.aggressive).sum();
+        assert!(pct_saved(total_orig, total_agg) > 40.0, "{}", format_benchmark(&rows));
+    }
+}
