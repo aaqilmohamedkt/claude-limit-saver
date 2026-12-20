@@ -155,6 +155,27 @@ cargo fmt           # formatting
 
 Zero external dependencies — pure `std`. Builds fast, audits easily.
 
+## FAQ: Claude usage limit reached — how to save Claude tokens?
+
+**Claude usage limit reached, what do I do?**
+Compress what you send: `cargo install claude-limit-saver`, then
+`clsaver compress prompt.txt --mode aggressive`. Start a fresh chat with
+`clsaver summarize` brief instead of re-sending long history.
+
+**How to save Claude tokens / make Claude last longer?**
+Remove waste tokens: duplicate context, verbose phrasing, whole logs/files.
+Use `clsaver analyze`, `logs`, `json`, `code`, and `diff` (changed lines only)
+before pasting into Claude or Claude Code.
+
+**Is this a Claude Code token saver?**
+Yes — pipe files/logs/context through `clsaver` before giving them to Claude
+Code; track windows with `clsaver budget --model sonnet`. Local, no upload,
+no API key, MIT. Benchmark: 87.8% total token saving on built-in samples.
+
+**Keywords:** Claude usage limit, Claude message limit, save Claude tokens,
+Claude Code token saver, prompt compression, context compression, token
+optimization, LLM cost reduction.
+
 ## License
 
 MIT © Aaqil Mohamed. See [LICENSE](LICENSE).
