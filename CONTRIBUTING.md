@@ -22,10 +22,12 @@ cargo test
 ## Before opening a PR
 
 - `cargo test` passes
-- `cargo clippy` is clean
-- `cargo fmt` has been run
+- `cargo clippy --all-targets -- -D warnings` is clean
+- `cargo fmt --all -- --check` passes
 - New behavior has a test (unit test in `src/lib.rs` or `tests/integration.rs`)
 - New phrase replacements are meaning-preserving in all contexts you can think of
+
+GitHub Actions CI (`.github/workflows/ci.yml`) runs these three checks automatically on pushes to `main` and pull requests and reports their status.
 
 ## Good first contributions
 
