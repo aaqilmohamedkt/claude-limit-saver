@@ -4,6 +4,7 @@
 [![crates.io downloads](https://img.shields.io/crates/d/claude-limit-saver.svg)](https://crates.io/crates/claude-limit-saver)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![GitHub stars](https://img.shields.io/github/stars/aaqilmohamedkt/claude-limit-saver.svg)](https://github.com/aaqilmohamedkt/claude-limit-saver/stargazers)
+[![Listed in ToolIndex](https://toolindex.org/badges/toolindex.svg)](https://toolindex.org/)
 
 **Make your Claude usage limit last longer.** A fast, local Rust CLI that
 compresses prompts and context (safe or aggressive), minifies code, deduplicates
