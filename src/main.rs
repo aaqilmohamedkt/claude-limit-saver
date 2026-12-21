@@ -45,7 +45,18 @@ fn has_flag(args: &[String], flag: &str) -> bool {
     args.iter().any(|a| a == flag)
 }
 fn positionals(args: &[String]) -> Vec<String> {
-    let value_flags = ["-o", "--mode", "--lang", "--max-tokens", "--limit", "--file", "--model", "--config", "--interval-ms", "--max-runs"];
+    let value_flags = [
+        "-o",
+        "--mode",
+        "--lang",
+        "--max-tokens",
+        "--limit",
+        "--file",
+        "--model",
+        "--config",
+        "--interval-ms",
+        "--max-runs",
+    ];
     let mut out = Vec::new();
     let mut i = 0;
     while i < args.len() {
@@ -152,7 +163,10 @@ fn read_input(args: &[String]) -> String {
 fn write_output(args: &[String], cfg: &Config, text: &str) {
     if has_flag(args, "--copy") || cfg.copy {
         if clipboard_write(text) {
-            eprintln!("clsaver: copied to clipboard (~{} tokens)", estimate_tokens(text));
+            eprintln!(
+                "clsaver: copied to clipboard (~{} tokens)",
+                estimate_tokens(text)
+            );
             return;
         }
         eprintln!("clsaver: no clipboard tool found, printing instead");
@@ -182,13 +196,16 @@ fn report_savings(label: &str, before: &str, after: &str) {
 }
 
 fn budget_command(args: &[String], cfg: &Config) {
-    let path = flag_value(args, "--file")
-        .unwrap_or_else(|| ".claude-limit-saver-budget.txt".to_string());
+    let path =
+        flag_value(args, "--file").unwrap_or_else(|| ".claude-limit-saver-budget.txt".to_string());
     let model = model_of(args, cfg);
     let limit_flag = flag_value(args, "--limit")
         .and_then(|v| v.parse::<usize>().ok())
         .or_else(|| model.map(|m| m.planning_budget()));
-    let action = positionals(args).first().cloned().unwrap_or_else(|| "show".into());
+    let action = positionals(args)
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "show".into());
     let load = |path: &str| -> Budget {
         fs::read_to_string(path)
             .ok()
@@ -225,7 +242,10 @@ fn budget_command(args: &[String], cfg: &Config) {
             print_budget(&budget, model);
         }
         other => {
-            eprintln!("clsaver: unknown budget action '{}' (show|record|reset)", other);
+            eprintln!(
+                "clsaver: unknown budget action '{}' (show|record|reset)",
+                other
+            );
             exit(1);
         }
     }
@@ -267,7 +287,11 @@ fn watch_command(args: &[String], cfg: &Config) {
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(500);
     let max_runs = flag_value(args, "--max-runs").and_then(|v| v.parse::<usize>().ok());
-    eprintln!("clsaver watch: {} (mode {}, Ctrl-C to stop)", file, mode.name());
+    eprintln!(
+        "clsaver watch: {} (mode {}, Ctrl-C to stop)",
+        file,
+        mode.name()
+    );
     let mut last: Option<SystemTime> = None;
     let mut runs = 0usize;
     loop {
@@ -307,7 +331,12 @@ fn main() {
             let out = if has_flag(&rest, "--auto") {
                 if let Ok(j) = compact_json(text.trim(), mode) {
                     j
-                } else if text.lines().filter(|l| l.contains("ERROR") || l.contains("WARN")).count() >= 3 {
+                } else if text
+                    .lines()
+                    .filter(|l| l.contains("ERROR") || l.contains("WARN"))
+                    .count()
+                    >= 3
+                {
                     dedup_logs(&text)
                 } else {
                     compress_with_mode(&text, mode)
@@ -391,8 +420,14 @@ fn main() {
             let report = analyze(&text);
             let agg = compress_with_mode(&text, Mode::Aggressive);
             let agg_tokens = estimate_tokens(&agg);
-            println!("Original:   ~{} tokens ({} chars)", report.original_tokens, report.original_chars);
-            println!("Safe:       ~{} tokens (saved {:.1}%)", report.compressed_tokens, report.saved_percent);
+            println!(
+                "Original:   ~{} tokens ({} chars)",
+                report.original_tokens, report.original_chars
+            );
+            println!(
+                "Safe:       ~{} tokens (saved {:.1}%)",
+                report.compressed_tokens, report.saved_percent
+            );
             println!(
                 "Aggressive: ~{} tokens (saved {:.1}%)",
                 agg_tokens,
@@ -445,11 +480,17 @@ fn main() {
                     .collect()
             };
             print!("{}", format_benchmark(&rows));
-            println!("Time: {:.2}ms (local, zero deps)", start.elapsed().as_secs_f64() * 1000.0);
+            println!(
+                "Time: {:.2}ms (local, zero deps)",
+                start.elapsed().as_secs_f64() * 1000.0
+            );
         }
         "watch" => watch_command(&rest, &cfg),
         "config" => {
-            let action = positionals(&rest).first().cloned().unwrap_or_else(|| "show".into());
+            let action = positionals(&rest)
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "show".into());
             let path = flag_value(&rest, "--config").unwrap_or_else(|| ".clsaver.toml".into());
             match action.as_str() {
                 "init" => {

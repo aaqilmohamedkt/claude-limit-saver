@@ -88,15 +88,36 @@ const AGGRESSIVE_PHRASES: &[(&str, &str)] = &[
 ];
 
 const FILLER_WORDS: &[&str] = &[
-    "basically", "actually", "literally", "simply", "just", "really", "very", "quite",
-    "essentially", "generally", "typically", "obviously", "clearly", "definitely", "certainly",
-    "probably", "perhaps", "maybe", "somewhat", "rather", "pretty", "fairly",
+    "basically",
+    "actually",
+    "literally",
+    "simply",
+    "just",
+    "really",
+    "very",
+    "quite",
+    "essentially",
+    "generally",
+    "typically",
+    "obviously",
+    "clearly",
+    "definitely",
+    "certainly",
+    "probably",
+    "perhaps",
+    "maybe",
+    "somewhat",
+    "rather",
+    "pretty",
+    "fairly",
 ];
 
 fn strip_filler(line: &str) -> String {
     line.split_whitespace()
         .filter(|w| {
-            let bare = w.trim_matches(|c: char| !c.is_alphanumeric()).to_ascii_lowercase();
+            let bare = w
+                .trim_matches(|c: char| !c.is_alphanumeric())
+                .to_ascii_lowercase();
             !FILLER_WORDS.contains(&bare.as_str())
         })
         .collect::<Vec<_>>()
@@ -118,11 +139,16 @@ fn aggressive_prose(text: &str) -> String {
         }
         let l = l.split_whitespace().collect::<Vec<_>>().join(" ");
         // Drop pure-politeness / empty lines.
-        let bare = l.trim_matches(|c: char| !c.is_alphanumeric()).to_ascii_lowercase();
+        let bare = l
+            .trim_matches(|c: char| !c.is_alphanumeric())
+            .to_ascii_lowercase();
         if bare.is_empty() && !line.trim().is_empty() {
             continue;
         }
-        if matches!(bare.as_str(), "thanks" | "thankyou" | "please" | "hi" | "hello" | "hey") {
+        if matches!(
+            bare.as_str(),
+            "thanks" | "thankyou" | "please" | "hi" | "hello" | "hey"
+        ) {
             continue;
         }
         out.push(l);
@@ -190,7 +216,18 @@ pub fn compress_with_mode(text: &str, mode: Mode) -> String {
 pub fn minify_code(code: &str, lang: &str) -> String {
     let hash_lang = matches!(
         lang.to_ascii_lowercase().as_str(),
-        "python" | "py" | "ruby" | "rb" | "sh" | "bash" | "shell" | "yaml" | "yml" | "toml" | "perl" | "r"
+        "python"
+            | "py"
+            | "ruby"
+            | "rb"
+            | "sh"
+            | "bash"
+            | "shell"
+            | "yaml"
+            | "yml"
+            | "toml"
+            | "perl"
+            | "r"
     );
     let mut out_lines: Vec<String> = Vec::new();
     let mut in_block_comment = false;
@@ -364,7 +401,11 @@ pub fn dedup_logs(text: &str) -> String {
         let t = line.trim_start();
         let is_frame = t.starts_with("at ")
             || t.starts_with("File \"")
-            || (t.starts_with('#') && t.chars().nth(1).map(|c| c.is_ascii_digit()).unwrap_or(false));
+            || (t.starts_with('#')
+                && t.chars()
+                    .nth(1)
+                    .map(|c| c.is_ascii_digit())
+                    .unwrap_or(false));
         if is_frame {
             if frames.len() < 3 {
                 frames.push(line.to_string());
@@ -431,7 +472,10 @@ impl<'a> Parser<'a> {
     }
     fn peek(&mut self) -> Result<u8, String> {
         self.ws();
-        self.b.get(self.i).copied().ok_or_else(|| "unexpected end of JSON".to_string())
+        self.b
+            .get(self.i)
+            .copied()
+            .ok_or_else(|| "unexpected end of JSON".to_string())
     }
     fn value(&mut self) -> Result<Json, String> {
         match self.peek()? {
@@ -502,14 +546,19 @@ impl<'a> Parser<'a> {
     fn number(&mut self) -> Result<Json, String> {
         let start = self.i;
         while self.i < self.b.len()
-            && matches!(self.b[self.i], b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E')
+            && matches!(
+                self.b[self.i],
+                b'0'..=b'9' | b'-' | b'+' | b'.' | b'e' | b'E'
+            )
         {
             self.i += 1;
         }
         if start == self.i {
             return Err("invalid JSON value".into());
         }
-        Ok(Json::Num(String::from_utf8_lossy(&self.b[start..self.i]).into_owned()))
+        Ok(Json::Num(
+            String::from_utf8_lossy(&self.b[start..self.i]).into_owned(),
+        ))
     }
     fn string(&mut self) -> Result<String, String> {
         // Assumes current byte is opening quote (after ws in peek).
@@ -759,12 +808,19 @@ pub fn diff_context(old: &str, new: &str, context: usize) -> String {
             }
             let run = i - start;
             let before = if start == 0 { 0 } else { context.min(run) };
-            let after = if i >= ops.len() { 0 } else { context.min(run - before) };
+            let after = if i >= ops.len() {
+                0
+            } else {
+                context.min(run - before)
+            };
             if run > before + after {
                 for k in start..start + before {
                     out.push_str(&format!("  {}\n", ops[k].1));
                 }
-                out.push_str(&format!("  ... {} unchanged lines omitted ...\n", run - before - after));
+                out.push_str(&format!(
+                    "  ... {} unchanged lines omitted ...\n",
+                    run - before - after
+                ));
                 for k in i - after..i {
                     out.push_str(&format!("  {}\n", ops[k].1));
                 }
@@ -791,7 +847,10 @@ pub fn cache_structure(text: &str) -> String {
     let mut current = String::new();
     let mut current_dynamic = false;
     let mut in_code = false;
-    let flush = |current: &mut String, dyn_flag: bool, stable: &mut Vec<String>, dynamic: &mut Vec<String>| {
+    let flush = |current: &mut String,
+                 dyn_flag: bool,
+                 stable: &mut Vec<String>,
+                 dynamic: &mut Vec<String>| {
         if !current.trim().is_empty() {
             if dyn_flag {
                 dynamic.push(current.trim_end().to_string());
@@ -1001,7 +1060,9 @@ pub fn summarize_smart(text: &str) -> String {
             continue;
         }
         for tok in line.split_whitespace() {
-            let tok = tok.trim_matches(|c: char| matches!(c, '`' | '"' | '\'' | ',' | ';' | '(' | ')' | ':'));
+            let tok = tok.trim_matches(|c: char| {
+                matches!(c, '`' | '"' | '\'' | ',' | ';' | '(' | ')' | ':')
+            });
             if EXTS.iter().any(|e| tok.ends_with(e)) && !files.iter().any(|f| f == tok) {
                 files.push(tok.to_string());
             }
@@ -1009,19 +1070,42 @@ pub fn summarize_smart(text: &str) -> String {
         let low = line.to_ascii_lowercase();
         if line.starts_with('#') {
             topics.push(line.trim_start_matches('#').trim().to_string());
-        } else if ["error", "exception", "panic", "failed", "traceback", "stack trace"]
-            .iter()
-            .any(|k| low.contains(k))
+        } else if [
+            "error",
+            "exception",
+            "panic",
+            "failed",
+            "traceback",
+            "stack trace",
+        ]
+        .iter()
+        .any(|k| low.contains(k))
         {
             errors.push(line.to_string());
-        } else if ["todo", "next step", "remaining", "follow-up", "follow up", "then we", "still need"]
-            .iter()
-            .any(|k| low.contains(k))
+        } else if [
+            "todo",
+            "next step",
+            "remaining",
+            "follow-up",
+            "follow up",
+            "then we",
+            "still need",
+        ]
+        .iter()
+        .any(|k| low.contains(k))
         {
             next.push(line.to_string());
-        } else if ["decided", "decision", "agreed", "conclusion", "we will use", "chosen", "going with"]
-            .iter()
-            .any(|k| low.contains(k))
+        } else if [
+            "decided",
+            "decision",
+            "agreed",
+            "conclusion",
+            "we will use",
+            "chosen",
+            "going with",
+        ]
+        .iter()
+        .any(|k| low.contains(k))
         {
             decisions.push(line.to_string());
         } else if line.ends_with('?') && line.len() > 12 {
@@ -1052,7 +1136,12 @@ pub fn summarize_smart(text: &str) -> String {
     section(&mut out, "Errors", &errors, 30);
     section(&mut out, "Next steps", &next, 40);
     section(&mut out, "Open questions", &questions, 20);
-    section(&mut out, "Code shared (re-paste only if still needed)", &code_blocks, 30);
+    section(
+        &mut out,
+        "Code shared (re-paste only if still needed)",
+        &code_blocks,
+        30,
+    );
     out
 }
 
@@ -1110,7 +1199,12 @@ pub fn benchmark_one(name: &str, text: &str) -> BenchRow {
     // Pick the best specialised transform per content as "aggressive".
     let agg_text = if let Ok(j) = compact_json(text.trim(), Mode::Aggressive) {
         j
-    } else if text.lines().filter(|l| l.contains("ERROR") || l.contains("WARN")).count() >= 3 {
+    } else if text
+        .lines()
+        .filter(|l| l.contains("ERROR") || l.contains("WARN"))
+        .count()
+        >= 3
+    {
         dedup_logs(text)
     } else {
         compress_with_mode(text, Mode::Aggressive)
@@ -1160,7 +1254,9 @@ mod tests {
 
     #[test]
     fn aggressive_beats_safe_and_strips_filler() {
-        let text = "Please basically just really fix this in order to make it work for example now.\n".repeat(3);
+        let text =
+            "Please basically just really fix this in order to make it work for example now.\n"
+                .repeat(3);
         let safe = compress_with_mode(&text, Mode::Safe);
         let agg = compress_with_mode(&text, Mode::Aggressive);
         assert!(estimate_tokens(&agg) < estimate_tokens(&safe));
@@ -1186,7 +1282,10 @@ mod tests {
     fn dedup_logs_collapses_normalized() {
         let mut text = String::new();
         for i in 0..20 {
-            text.push_str(&format!("2026-01-01T00:00:{:02}Z ERROR req {} failed\n", i, i));
+            text.push_str(&format!(
+                "2026-01-01T00:00:{:02}Z ERROR req {} failed\n",
+                i, i
+            ));
         }
         text.push_str("INFO started\n");
         let out = dedup_logs(&text);
@@ -1216,7 +1315,10 @@ mod tests {
 
     #[test]
     fn diff_only_changed() {
-        let old = (0..200).map(|i| format!("line {}", i)).collect::<Vec<_>>().join("\n");
+        let old = (0..200)
+            .map(|i| format!("line {}", i))
+            .collect::<Vec<_>>()
+            .join("\n");
         let new = old.replace("line 25\n", "line twenty-five\n");
         let d = diff_context(&old, &new, 1);
         assert!(d.contains("- line 25"));
@@ -1239,7 +1341,9 @@ mod tests {
     fn model_budgets_and_config() {
         assert!(Model::Haiku.planning_budget() > Model::Opus.planning_budget());
         assert_eq!(Model::parse("claude-sonnet-4"), Some(Model::Sonnet));
-        let cfg = Config::from_file_text("mode = \"aggressive\"\nmodel = \"opus\"\nmax_tokens = 2000\ncopy = true\n");
+        let cfg = Config::from_file_text(
+            "mode = \"aggressive\"\nmodel = \"opus\"\nmax_tokens = 2000\ncopy = true\n",
+        );
         assert_eq!(cfg.mode, Mode::Aggressive);
         assert_eq!(cfg.model, Some(Model::Opus));
         assert_eq!(cfg.max_tokens, 2000);
@@ -1265,6 +1369,10 @@ mod tests {
             .collect();
         let total_orig: usize = rows.iter().map(|r| r.original).sum();
         let total_agg: usize = rows.iter().map(|r| r.aggressive).sum();
-        assert!(pct_saved(total_orig, total_agg) > 40.0, "{}", format_benchmark(&rows));
+        assert!(
+            pct_saved(total_orig, total_agg) > 40.0,
+            "{}",
+            format_benchmark(&rows)
+        );
     }
 }
