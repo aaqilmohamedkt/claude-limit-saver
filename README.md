@@ -44,6 +44,35 @@ error logs **98.2%**, pretty JSON **82.8%**, commented code **44.4%** —
 
 If this saves your limit even once, a ⭐ helps other Claude users find it.
 
+## Try it in 30 seconds
+
+No file needed — pipe one verbose sentence straight in (real output):
+
+```bash
+cargo install claude-limit-saver
+echo "I would like you to please note that in order to fix this bug, due to the fact that it crashes a large number of times, please utilize the existing module." | clsaver compress --mode aggressive
+# note: to fix this bug, because it crashes many times, use the existing module.
+# clsaver aggressive: ~42 -> ~20 tokens (saved ~22, 52.4%)
+```
+
+Before / after on [`examples/verbose-prompt.txt`](examples/verbose-prompt.txt)
+(duplicated verbose prompt + code block), aggressive mode:
+
+```text
+Before (~143 tokens):
+I would like you to please note that in order to fix the login bug, it is able to crash a large number of times.
+(same line repeated)
+Due to the fact that the session token expires, at this point in time users are able to see a blank page.
+Could you please utilize the existing auth module and approximately check a lot of edge cases?
+
+After (~60 tokens, saved 58.0%):
+note: to fix the login bug, it can crash many times.
+Because the session token expires, now users can see a blank page.
+use the existing auth module and ~ check many edge cases?
+```
+
+Then check your own worst paste: `clsaver analyze your-file.txt`.
+
 ## Why
 
 Claude limits are hit by *tokens*, and most tokens people send are waste:
