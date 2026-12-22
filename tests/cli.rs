@@ -1,0 +1,56 @@
+//! CLI contract tests: stdin input, unreadable files and invalid UTF-8
+//! must fail loudly (non-zero exit, message on stderr, nothing on stdout).
+
+use std::io::Write;
+use std::process::{Command, Output, Stdio};
+
+fn run(args: &[&str], stdin: &[u8]) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_clsaver"))
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn clsaver");
+    child.stdin.take().unwrap().write_all(stdin).unwrap();
+    child.wait_with_output().expect("wait clsaver")
+}
+
+#[test]
+fn stdin_pipe_and_dash_both_work() {
+    for args in [&["compress"][..], &["compress", "-"][..]] {
+        let out = run(args, b"hello stdin\n");
+        assert!(out.status.success(), "args={args:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "hello stdin\n");
+    }
+    let out = run(&["json"], br#"{"e":"\ud83d\ude00"}"#);
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "{\"e\":\"\u{1f600}\"}");
+}
+
+#[test]
+fn unreadable_file_exits_nonzero_with_stderr() {
+    let out = run(&["compress", "/nonexistent-clsaver-test.txt"], b"");
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("cannot read /nonexistent-clsaver-test.txt"), "{stderr}");
+}
+
+#[test]
+fn invalid_utf8_file_and_stdin_exit_nonzero() {
+    let path = std::env::temp_dir().join("clsaver-invalid-utf8-test.bin");
+    std::fs::write(&path, [0xff, 0xfe, b'a']).unwrap();
+    let out = run(&["compress", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot read"));
+
+    let out = run(&["compress"], &[0xff, 0xfe]);
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("cannot read stdin"), "{stderr}");
+    assert!(stderr.contains("UTF-8"), "{stderr}");
+}
