@@ -1036,7 +1036,7 @@ impl Config {
     }
     pub fn to_file_text(&self) -> String {
         format!(
-            "# clsaver config\nmode = "{}\"\nmodel = "{}\"\nmax_tokens = {}\ncopy = {}\n",
+            "# clsaver config\nmode = \"{}\"\nmodel = \"{}\"\nmax_tokens = {}\ncopy = {}\n",
             self.mode.name(),
             self.model.map(|m| m.name()).unwrap_or("sonnet"),
             self.max_tokens,
