@@ -12,7 +12,9 @@ fn run(args: &[&str], stdin: &[u8]) -> Output {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn clsaver");
-    child.stdin.take().unwrap().write_all(stdin).unwrap();
+    // Commands that reject their arguments exit before reading stdin;
+    // writing then races a broken pipe, which is not a test failure.
+    let _ = child.stdin.take().unwrap().write_all(stdin);
     child.wait_with_output().expect("wait clsaver")
 }
 
@@ -201,4 +203,39 @@ fn unknown_flags_and_bad_numbers_fail_loudly() {
     let bad = run(&["compress", "--mode=bogus"], b"hello world\n");
     assert!(!bad.status.success());
     assert!(String::from_utf8_lossy(&bad.stderr).contains("invalid --mode 'bogus'"));
+}
+
+#[test]
+fn extra_positional_arguments_fail_loudly() {
+    // `compress a.txt b.txt` used to compress only a.txt and exit 0,
+    // silently dropping b.txt; same for diff/config/budget extras and
+    // for a file combined with --clipboard.
+    for (args, needle) in [
+        (
+            vec!["compress", "a.txt", "b.txt"],
+            "unexpected extra argument 'b.txt'",
+        ),
+        (
+            vec!["diff", "a.txt", "b.txt", "c.txt"],
+            "unexpected extra argument 'c.txt'",
+        ),
+        (
+            vec!["config", "show", "extra"],
+            "unexpected extra argument 'extra'",
+        ),
+        (
+            vec!["budget", "show", "extra"],
+            "unexpected extra argument 'extra'",
+        ),
+        (
+            vec!["compress", "a.txt", "--clipboard"],
+            "either a file or --clipboard, not both",
+        ),
+    ] {
+        let out = run(&args, b"hello world this is a test prompt\n");
+        assert!(!out.status.success(), "{args:?} should fail");
+        assert!(out.stdout.is_empty(), "{args:?} stdout not empty");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(needle), "{args:?}: {stderr}");
+    }
 }

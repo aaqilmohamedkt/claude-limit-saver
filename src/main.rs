@@ -142,6 +142,40 @@ fn positionals(args: &[String]) -> Vec<String> {
     out
 }
 
+/// Extra positional arguments used to be silently dropped: e.g.
+/// `clsaver compress a.txt b.txt` compressed only a.txt and exited 0,
+/// so a user could paste the result believing both files were included.
+fn validate_positionals(command: &str, args: &[String]) {
+    let pos = positionals(args);
+    let max = match command {
+        "diff" => 2,
+        "budget" => {
+            if pos.first().map(|a| a.as_str()) == Some("record") {
+                2
+            } else {
+                1
+            }
+        }
+        "compress" | "code" | "logs" | "json" | "cache" | "estimate" | "analyze" | "summarize"
+        | "chunk" | "benchmark" | "bench" | "watch" | "config" => 1,
+        "help" | "--help" | "-h" | "--version" | "-V" | "version" => 0,
+        _ => return, // unknown command: dispatch reports it
+    };
+    if pos.len() > max {
+        eprintln!(
+            "clsaver: unexpected extra argument '{}' for '{command}' (see clsaver --help)",
+            pos[max]
+        );
+        exit(1);
+    }
+    // A file argument plus --clipboard is ambiguous: clipboard used to
+    // silently win and the named file was never read.
+    if max == 1 && command != "config" && has_flag(args, "--clipboard") && !pos.is_empty() {
+        eprintln!("clsaver: give either a file or --clipboard, not both");
+        exit(1);
+    }
+}
+
 fn load_config(args: &[String]) -> Config {
     let path = flag_value(args, "--config").unwrap_or_else(|| ".clsaver.toml".to_string());
     fs::read_to_string(&path)
@@ -423,6 +457,7 @@ fn main() {
     let command = args.first().map(|s| s.as_str()).unwrap_or("help");
     let rest: Vec<String> = args.iter().skip(1).cloned().collect();
     validate_args(&rest);
+    validate_positionals(command, &rest);
     let cfg = load_config(&rest);
     let mode = mode_of(&rest, &cfg);
 
