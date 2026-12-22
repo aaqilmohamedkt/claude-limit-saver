@@ -1292,7 +1292,7 @@ mod tests {
 
     #[test]
     fn minify_code_strips_comments_keeps_strings() {
-        let code = "// header\nfn main() { // inline\n    let url = \"https://x.com // not comment\";\n\n\n    println!(\"{}", url); /* block */\n}\n";
+        let code = "// header\nfn main() { // inline\n    let url = \"https://x.com // not comment\";\n\n\n    println!(\"{}\", url); /* block */\n}\n";
         let out = minify_code(code, "rust");
         assert!(!out.contains("header"));
         assert!(out.contains("https://x.com // not comment"));
