@@ -176,11 +176,41 @@ fn validate_positionals(command: &str, args: &[String]) {
     }
 }
 
-fn load_config(args: &[String]) -> Config {
-    let path = flag_value(args, "--config").unwrap_or_else(|| ".clsaver.toml".to_string());
-    fs::read_to_string(&path)
-        .map(|t| Config::from_file_text(&t))
-        .unwrap_or_default()
+fn load_config(command: &str, args: &[String]) -> Config {
+    // Help/version and `config init` (which creates the file) must not
+    // require a readable, valid config first.
+    let creating =
+        command == "config" && positionals(args).first().map(|a| a.as_str()) == Some("init");
+    if creating
+        || matches!(
+            command,
+            "help" | "--help" | "-h" | "--version" | "-V" | "version"
+        )
+    {
+        return Config::default();
+    }
+    // An explicit --config that is missing/unreadable, or any config
+    // file that is present but invalid, used to be silently ignored
+    // and the command ran with defaults and exit 0. Only a missing
+    // default .clsaver.toml means "use defaults".
+    let explicit = flag_value(args, "--config");
+    let path = explicit
+        .clone()
+        .unwrap_or_else(|| ".clsaver.toml".to_string());
+    match fs::read_to_string(&path) {
+        Ok(t) => match Config::try_from_file_text(&t) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                eprintln!("clsaver: invalid config {path}: {e}");
+                exit(1);
+            }
+        },
+        Err(e) if explicit.is_some() || e.kind() != io::ErrorKind::NotFound => {
+            eprintln!("clsaver: cannot read config {path}: {e}");
+            exit(1);
+        }
+        Err(_) => Config::default(),
+    }
 }
 fn mode_of(args: &[String], cfg: &Config) -> Mode {
     // An explicit but unrecognised --mode must fail loudly, not silently
@@ -458,7 +488,7 @@ fn main() {
     let rest: Vec<String> = args.iter().skip(1).cloned().collect();
     validate_args(&rest);
     validate_positionals(command, &rest);
-    let cfg = load_config(&rest);
+    let cfg = load_config(command, &rest);
     let mode = mode_of(&rest, &cfg);
 
     match command {

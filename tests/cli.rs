@@ -239,3 +239,56 @@ fn extra_positional_arguments_fail_loudly() {
         assert!(stderr.contains(needle), "{args:?}: {stderr}");
     }
 }
+
+#[test]
+fn invalid_or_missing_config_fails_loudly() {
+    // Invalid values in a config file (and an explicit --config that
+    // does not exist) used to be silently ignored: the command ran
+    // with defaults and exit 0, e.g. chunking at "at most ~0 tokens".
+    let dir = std::env::temp_dir();
+    for (name, text, needle) in [
+        ("mode", "mode = \"agressive\"\n", "invalid mode 'agressive'"),
+        ("model", "model = \"sonet\"\n", "invalid model 'sonet'"),
+        ("zero", "max_tokens = 0\n", "invalid max_tokens '0'"),
+        ("copy", "copy = maybe\n", "invalid copy 'maybe'"),
+        ("junk", "not a setting\n", "expected key = value"),
+    ] {
+        let path = dir.join(format!("clsaver-bad-config-{name}-test.toml"));
+        std::fs::write(&path, text).unwrap();
+        let out = run(
+            &["compress", "--config", path.to_str().unwrap()],
+            b"hello world\n",
+        );
+        let _ = std::fs::remove_file(&path);
+        assert!(!out.status.success(), "{name} should fail");
+        assert!(out.stdout.is_empty(), "{name} stdout not empty");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(needle), "{name}: {stderr}");
+    }
+    let out = run(
+        &["compress", "--config", "/nonexistent-clsaver-config.toml"],
+        b"hello world\n",
+    );
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("cannot read config /nonexistent-clsaver-config.toml"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // A valid config is still honoured, and `config init` can create
+    // a file at an explicit path that does not exist yet.
+    let path = dir.join("clsaver-good-config-test.toml");
+    let _ = std::fs::remove_file(&path);
+    let out = run(&["config", "init", "--config", path.to_str().unwrap()], b"");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = run(&["config", "show", "--config", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("mode = \"aggressive\""));
+}

@@ -1235,33 +1235,68 @@ impl Default for Config {
     }
 }
 impl Config {
-    pub fn from_file_text(text: &str) -> Config {
+    /// Parse config text, rejecting invalid values for known keys.
+    /// A typo like `mode = "agressive"` or `max_tokens = 0` used to be
+    /// silently ignored, so the tool ran with defaults and exit 0.
+    /// Unknown keys are still ignored for forward compatibility.
+    pub fn try_from_file_text(text: &str) -> Result<Config, String> {
         let mut cfg = Config::default();
-        for line in text.lines() {
-            let line = line.trim();
+        for (i, raw) in text.lines().enumerate() {
+            let line = raw.trim();
             if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
                 continue;
             }
-            if let Some((k, v)) = line.split_once('=') {
-                let v = v.trim().trim_matches('"').trim_matches('\'');
-                match k.trim() {
-                    "mode" => {
-                        if let Some(m) = Mode::parse(v) {
-                            cfg.mode = m;
-                        }
-                    }
-                    "model" => cfg.model = Model::parse(v),
-                    "max_tokens" => {
-                        if let Ok(n) = v.replace('_', "").parse() {
-                            cfg.max_tokens = n;
-                        }
-                    }
-                    "copy" => cfg.copy = matches!(v, "true" | "yes" | "1"),
-                    _ => {}
+            let Some((k, v)) = line.split_once('=') else {
+                return Err(format!("line {}: expected key = value", i + 1));
+            };
+            let v = v.trim().trim_matches('"').trim_matches('\'');
+            match k.trim() {
+                "mode" => {
+                    cfg.mode = Mode::parse(v).ok_or_else(|| {
+                        format!(
+                            "line {}: invalid mode '{v}' (expected safe|aggressive)",
+                            i + 1
+                        )
+                    })?;
                 }
+                "model" => {
+                    cfg.model = Some(Model::parse(v).ok_or_else(|| {
+                        format!(
+                            "line {}: invalid model '{v}' (expected haiku|sonnet|opus)",
+                            i + 1
+                        )
+                    })?);
+                }
+                "max_tokens" => {
+                    cfg.max_tokens = match v.replace('_', "").parse::<usize>() {
+                        Ok(n) if n > 0 => n,
+                        _ => {
+                            return Err(format!(
+                                "line {}: invalid max_tokens '{v}' (expected a positive number)",
+                                i + 1
+                            ))
+                        }
+                    };
+                }
+                "copy" => {
+                    cfg.copy = match v {
+                        "true" | "yes" | "1" => true,
+                        "false" | "no" | "0" => false,
+                        _ => {
+                            return Err(format!(
+                                "line {}: invalid copy '{v}' (expected true|false)",
+                                i + 1
+                            ))
+                        }
+                    };
+                }
+                _ => {}
             }
         }
-        cfg
+        Ok(cfg)
+    }
+    pub fn from_file_text(text: &str) -> Config {
+        Self::try_from_file_text(text).unwrap_or_default()
     }
     pub fn to_file_text(&self) -> String {
         format!(
