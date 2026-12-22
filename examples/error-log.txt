@@ -1,0 +1,12 @@
+2026-12-22T10:01:03Z ERROR auth token expired for user 1042
+2026-12-22T10:01:04Z ERROR auth token expired for user 1042
+2026-12-22T10:01:05Z ERROR auth token expired for user 1042
+2026-12-22T10:01:06Z ERROR auth token expired for user 1042
+2026-12-22T10:01:07Z ERROR auth token expired for user 1042
+2026-12-22T10:01:08Z ERROR auth token expired for user 1042
+2026-12-22T10:01:09Z ERROR auth token expired for user 1042
+2026-12-22T10:01:10Z ERROR auth token expired for user 1042
+2026-12-22T10:01:11Z WARN db pool wait 250ms query=SELECT
+2026-12-22T10:01:12Z WARN db pool wait 250ms query=SELECT
+2026-12-22T10:01:13Z WARN db pool wait 250ms query=SELECT
+2026-12-22T10:01:14Z INFO request GET /dashboard 200 41ms

@@ -1,0 +1,31 @@
+{
+    "errors": [
+        {
+            "code": "token_expired",
+            "detail": null,
+            "message": "session token expired"
+        }
+    ],
+    "session": {
+        "expired": true,
+        "id": "8f31",
+        "metadata": {},
+        "redirect": "/login"
+    },
+    "user": {
+        "avatar": "",
+        "email": null,
+        "id": 1042,
+        "name": "example-user",
+        "roles": [
+            "reader",
+            "editor"
+        ],
+        "settings": {
+            "beta": null,
+            "notifications": true,
+            "tags": [],
+            "theme": "dark"
+        }
+    }
+}
