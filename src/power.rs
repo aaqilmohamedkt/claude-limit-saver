@@ -593,7 +593,34 @@ impl<'a> Parser<'a> {
                             )
                             .map_err(|_| "bad \\u escape")?;
                             self.i += 4;
-                            s.push(char::from_u32(code).unwrap_or('\u{fffd}'));
+                            if (0xD800..0xDC00).contains(&code) {
+                                // High surrogate: combine with a following
+                                // \uDC00-\uDFFF low surrogate (e.g. emoji
+                                // written as \\ud83d\\ude00). A lone surrogate
+                                // becomes U+FFFD instead of corrupting output.
+                                let low = if self.b.get(self.i) == Some(&b'\\')
+                                    && self.b.get(self.i + 1) == Some(&b'u')
+                                {
+                                    self.b
+                                        .get(self.i + 2..self.i + 6)
+                                        .and_then(|h| std::str::from_utf8(h).ok())
+                                        .and_then(|h| u32::from_str_radix(h, 16).ok())
+                                        .filter(|c| (0xDC00..0xE000).contains(c))
+                                } else {
+                                    None
+                                };
+                                match low {
+                                    Some(low) => {
+                                        self.i += 6;
+                                        let combined =
+                                            0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                                        s.push(char::from_u32(combined).unwrap_or('\u{fffd}'));
+                                    }
+                                    None => s.push('\u{fffd}'),
+                                }
+                            } else {
+                                s.push(char::from_u32(code).unwrap_or('\u{fffd}'));
+                            }
                         }
                         _ => return Err("bad escape".into()),
                     }
@@ -1302,6 +1329,32 @@ mod tests {
         let agg = compact_json(text, Mode::Aggressive).unwrap();
         assert_eq!(agg.trim(), "{\"a\":1,\"d\":[1,2,3]}");
         assert!(compact_json("{bad", Mode::Safe).is_err());
+    }
+
+    #[test]
+    fn json_escaping_golden() {
+        // Control chars, quote and backslash round-trip as valid escapes.
+        let out = compact_json(
+            \"{\"ctrl\":\"a\\u0001b\\u001fc\\u0008d\\u000ce\",\"q\":\"\\\"x\\\\\",\"nl\":\"a\\nb\\tc\\rd\"}\",
+            Mode::Safe,
+        )
+        .unwrap();
+        assert_eq!(
+            out.trim(),
+            \"{\"ctrl\":\"a\\u0001b\\u001fc\\u0008d\\u000ce\",\"q\":\"\\\"x\\\\\",\"nl\":\"a\\nb\\tc\\rd\"}\"
+        );
+        // Surrogate pairs combine into the real character, and a
+        // lone surrogate degrades to U+FFFD rather than invalid output.
+        let emoji = compact_json(\"{\"e\":\"\\ud83d\\ude00\"}\", Mode::Safe).unwrap();
+        assert_eq!(emoji.trim(), \"{\"e\":\"\u{1f600}\"}\");
+        let lone = compact_json(\"{\"e\":\"\\ud83dx\"}\", Mode::Safe).unwrap();
+        assert_eq!(lone.trim(), \"{\"e\":\"\u{fffd}x\"}\");
+        // Raw control characters inside a string are re-escaped on emit.
+        let raw = compact_json(\"{\"c\":\"a\u{0002}b\"}\", Mode::Safe).unwrap();
+        assert_eq!(raw.trim(), \"{\"c\":\"a\\u0002b\"}\");
+        // Bad escapes are errors, never silently accepted.
+        assert!(compact_json(\"{\"c\":\"\\x\"}\", Mode::Safe).is_err());
+        assert!(compact_json(\"{\"c\":\"\\u00zz\"}\", Mode::Safe).is_err());
     }
 
     #[test]
