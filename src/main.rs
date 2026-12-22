@@ -79,14 +79,33 @@ fn load_config(args: &[String]) -> Config {
         .unwrap_or_default()
 }
 fn mode_of(args: &[String], cfg: &Config) -> Mode {
-    flag_value(args, "--mode")
-        .and_then(|v| Mode::parse(&v))
-        .unwrap_or(cfg.mode)
+    // An explicit but unrecognised --mode must fail loudly, not silently
+    // fall back to the config default (a typo would otherwise compress
+    // in the wrong mode with a success exit code).
+    if has_flag(args, "--mode") {
+        match flag_value(args, "--mode").and_then(|v| Mode::parse(&v).map(|m| (v, m))) {
+            Some((_, m)) => return m,
+            None => {
+                let given = flag_value(args, "--mode").unwrap_or_default();
+                eprintln!("clsaver: invalid --mode '{given}' (expected safe|aggressive)");
+                std::process::exit(1);
+            }
+        }
+    }
+    cfg.mode
 }
 fn model_of(args: &[String], cfg: &Config) -> Option<Model> {
-    flag_value(args, "--model")
-        .and_then(|v| Model::parse(&v))
-        .or(cfg.model)
+    if has_flag(args, "--model") {
+        match flag_value(args, "--model").and_then(|v| Model::parse(&v).map(|m| (v, m))) {
+            Some((_, m)) => return Some(m),
+            None => {
+                let given = flag_value(args, "--model").unwrap_or_default();
+                eprintln!("clsaver: invalid --model '{given}' (expected haiku|sonnet|opus)");
+                std::process::exit(1);
+            }
+        }
+    }
+    cfg.model
 }
 
 fn clipboard_read() -> Option<String> {
@@ -428,9 +447,10 @@ fn main() {
                 }
                 return;
             }
+            let model = model_of(&rest, &cfg);
             let tokens = estimate_tokens(&text);
             println!("~{} tokens ({} characters)", tokens, text.chars().count());
-            if let Some(m) = model_of(&rest, &cfg) {
+            if let Some(m) = model {
                 println!(
                     "Model {}: {:.1}% of ~{} context, {:.1}% of planning budget {}",
                     m.name(),

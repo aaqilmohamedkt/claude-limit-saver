@@ -124,3 +124,32 @@ fn estimate_transcript_fixture_and_malformed() {
     let stderr = String::from_utf8_lossy(&bad.stderr);
     assert!(stderr.contains("invalid transcript: line 2"), "{stderr}");
 }
+
+#[test]
+fn invalid_mode_and_model_fail_loudly() {
+    // A typo'd --mode/--model used to silently fall back to defaults
+    // with exit 0; it must now error on stderr with empty stdout.
+    for (args, needle) in [
+        (
+            vec!["compress", "--mode", "bogus"],
+            "invalid --mode 'bogus'",
+        ),
+        (vec!["compress", "--mode"], "invalid --mode"),
+        (
+            vec!["estimate", "--model", "bogus"],
+            "invalid --model 'bogus'",
+        ),
+    ] {
+        let out = run(&args, b"hello world this is a test prompt\n");
+        assert!(!out.status.success(), "{args:?} should fail");
+        assert!(out.stdout.is_empty(), "{args:?} stdout not empty");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(needle), "{args:?}: {stderr}");
+    }
+    // Valid values still work.
+    let ok = run(
+        &["compress", "--mode", "aggressive"],
+        b"hello world this is a test prompt\n",
+    );
+    assert!(ok.status.success());
+}

@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- Invalid `--mode`/`--model` values (or a missing value) now exit non-zero with the error on stderr instead of silently falling back to defaults.
 - `estimate --transcript`: Claude Code JSONL transcript report — per-turn tokens, user/assistant split, largest turns, recorded `usage` totals, summarize tip; malformed lines error with the line number. Sample fixture in `examples/sample-transcript.jsonl`.
 - `compress` now removes blank lines between bulleted/numbered list items; paragraph separation and fenced code are unchanged.
 - `analyze --json`: machine-readable savings report (original/safe/aggressive tokens, saved, percent, warnings) for scripting and CI. Human output unchanged without the flag.
