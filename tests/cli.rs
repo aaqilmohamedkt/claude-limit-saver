@@ -25,7 +25,10 @@ fn stdin_pipe_and_dash_both_work() {
     }
     let out = run(&["json"], br#"{"e":"\ud83d\ude00"}"#);
     assert!(out.status.success());
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "{\"e\":\"\u{1f600}\"}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "{\"e\":\"\u{1f600}\"}"
+    );
 }
 
 #[test]
@@ -34,7 +37,10 @@ fn unreadable_file_exits_nonzero_with_stderr() {
     assert!(!out.status.success());
     assert!(out.stdout.is_empty());
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("cannot read /nonexistent-clsaver-test.txt"), "{stderr}");
+    assert!(
+        stderr.contains("cannot read /nonexistent-clsaver-test.txt"),
+        "{stderr}"
+    );
 }
 
 #[test]
