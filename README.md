@@ -73,6 +73,10 @@ use the existing auth module and ~ check many edge cases?
 
 Then check your own worst paste: `clsaver analyze your-file.txt`.
 
+More measured examples in [`examples/`](examples/README.md): a repeated
+error log deduplicated ~178 -> ~47 tokens (73.6% saved) and pretty-printed
+JSON compacted ~155 -> ~63 tokens (59.4% saved), with the exact commands.
+
 ## Why
 
 Claude limits are hit by *tokens*, and most tokens people send are waste:
