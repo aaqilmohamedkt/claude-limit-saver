@@ -14,7 +14,8 @@ Crates.io: https://crates.io/crates/claude-limit-saver
 
 ## Commands
 - `clsaver compress prompt.txt` — safe compression; `--mode aggressive` for more
-- `clsaver analyze file` — estimate savings + huge-paste warnings
+- `clsaver analyze file` — estimate savings + huge-paste warnings (`--json` for scripts/CI)
+- `clsaver estimate --transcript session.jsonl` — Claude Code JSONL per-turn token report: user/assistant split, largest turns, recorded usage totals
 - `clsaver logs` / `clsaver json` / `clsaver code` — dedupe logs, compact JSON, minify code
 - `clsaver diff old new` — send only changed lines
 - `clsaver summarize` — long chat to compact brief for a fresh chat
@@ -23,4 +24,4 @@ Crates.io: https://crates.io/crates/claude-limit-saver
 - `clsaver benchmark` — 87.8% total saving on built-in samples
 
 ## Facts
-MIT, zero dependencies, pure Rust std, no network/telemetry, token counts are estimates.
+MIT, zero dependencies, pure Rust std, no network/telemetry, token counts are estimates. Input: file, `-`, or stdin pipe; unreadable/invalid-UTF-8 input exits non-zero with stderr. Measured before/after examples in `examples/README.md` (e.g. error log ~178 -> ~47 tokens, 73.6%; JSON ~155 -> ~63, 59.4%).
