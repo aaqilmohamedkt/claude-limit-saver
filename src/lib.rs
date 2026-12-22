@@ -115,7 +115,8 @@ fn collapse_whitespace(line: &str) -> String {
 ///
 /// What it does, in prose sections only:
 /// - normalizes line endings
-/// - collapses redundant whitespace and blank lines
+/// - collapses redundant whitespace and blank lines, and removes blank
+///   lines between list items (paragraph separation elsewhere is kept)
 /// - shortens verbose phrasing (meaning-preserving replacements)
 /// - removes exact duplicate lines (case/space-insensitive), keeping the first
 ///
@@ -168,6 +169,36 @@ pub fn compress(text: &str) -> String {
         out_lines.push(cleaned);
         last_blank = false;
     }
+
+    // Remove blank lines between two list items; keep the blank that
+    // separates a list from surrounding prose. Fenced code is untouched.
+    let is_list_item = |line: &str| {
+        let t = line.trim_start();
+        if ["- ", "* ", "+ "].iter().any(|m| t.starts_with(m)) {
+            return true;
+        }
+        let digits: usize = t.chars().take_while(|c| c.is_ascii_digit()).count();
+        digits > 0 && (t[digits..].starts_with(". ") || t[digits..].starts_with(") "))
+    };
+    let mut tightened: Vec<String> = Vec::with_capacity(out_lines.len());
+    let mut in_code = false;
+    for (i, line) in out_lines.iter().enumerate() {
+        if line.trim_start().starts_with("```") {
+            in_code = !in_code;
+        }
+        if line.is_empty() && !in_code {
+            let prev_is_item = tightened.last().is_some_and(|l| is_list_item(l));
+            let next_is_item = out_lines[i + 1..]
+                .iter()
+                .find(|l| !l.is_empty())
+                .is_some_and(|l| is_list_item(l));
+            if prev_is_item && next_is_item {
+                continue;
+            }
+        }
+        tightened.push(line.clone());
+    }
+    let mut out_lines = tightened;
 
     // Drop trailing blank lines, end with a single newline.
     while out_lines.last().map(|l| l.is_empty()).unwrap_or(false) {
@@ -529,6 +560,37 @@ mod tests {
     fn compress_collapses_whitespace_and_blanks() {
         let out = compress("hello    world\n\n\n\nnext   line\n");
         assert_eq!(out, "hello world\n\nnext line\n");
+    }
+
+    #[test]
+    fn compress_removes_blank_lines_between_list_items() {
+        let out = compress("- first item\n\n\n- second item\n\n\n\n- third item\n");
+        assert_eq!(out, "- first item\n- second item\n- third item\n");
+    }
+
+    #[test]
+    fn compress_removes_blank_lines_between_numbered_items() {
+        let out = compress("1. first step here\n\n2. second step here\n\n3) third step here\n");
+        assert_eq!(
+            out,
+            "1. first step here\n2. second step here\n3) third step here\n"
+        );
+    }
+
+    #[test]
+    fn compress_keeps_paragraph_and_list_separation() {
+        // Non-list paragraphs keep their blank line.
+        let out = compress("first paragraph here\n\n\nsecond paragraph here\n");
+        assert_eq!(out, "first paragraph here\n\nsecond paragraph here\n");
+        // Blank lines separating a list from surrounding prose are kept.
+        let out = compress("intro text here\n\n- only item here\n\noutro text here\n");
+        assert_eq!(
+            out,
+            "intro text here\n\n- only item here\n\noutro text here\n"
+        );
+        // Blank lines inside fenced code are untouched.
+        let out = compress("```md\n- first item\n\n- second item\n```\n");
+        assert!(out.contains("- first item\n\n- second item"));
     }
 
     #[test]

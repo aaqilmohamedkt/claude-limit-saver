@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- `compress` now removes blank lines between bulleted/numbered list items; paragraph separation and fenced code are unchanged.
 - `analyze --json`: machine-readable savings report (original/safe/aggressive tokens, saved, percent, warnings) for scripting and CI. Human output unchanged without the flag.
 - JSON `\uXXXX` surrogate pairs (e.g. emoji) now decode correctly; lone surrogates degrade to U+FFFD. Unreadable files and invalid UTF-8 (file or stdin) exit non-zero with the error on stderr.
 - README: measured before/after examples (`examples/`), 30-second try-it, Windows install and stdin piping sections.
