@@ -1335,7 +1335,7 @@ mod tests {
     fn json_escaping_golden() {
         // Control chars, quote and backslash round-trip as valid escapes.
         let out = compact_json(
-            "{\"ctrl\":\"a\\u0001b\\u001fc\\u0008d\\u000ce\",\"q\":\"\\\"x\\\\\",\"nl\":\"a\\nb\\tc\\rd\"}\",
+            "{\"ctrl\":\"a\\u0001b\\u001fc\\u0008d\\u000ce\",\"q\":\"\\\"x\\\\\",\"nl\":\"a\\nb\\tc\\rd\"}",
             Mode::Safe,
         )
         .unwrap();
