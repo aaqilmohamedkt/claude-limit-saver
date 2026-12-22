@@ -131,6 +131,41 @@ Or run without installing:
 cargo run --release -- compress examples/verbose-prompt.txt
 ```
 
+### Windows
+
+Install [Rust via rustup](https://rustup.rs), then in PowerShell:
+
+```powershell
+cargo install claude-limit-saver
+clsaver --help
+```
+
+Cargo puts `clsaver.exe` in `%USERPROFILE%\.cargo\bin`, which rustup adds
+to your `PATH`; if `clsaver` is not found, open a new terminal or add that
+folder to `PATH` manually. Building from source works the same as above —
+the binary lands at `target\release\clsaver.exe`.
+
+### Piping via stdin
+
+Every command reads stdin when no file is given (or with `-`), so you can
+pipe straight from other tools — macOS/Linux:
+
+```bash
+cat prompt.txt | clsaver compress
+pbpaste | clsaver analyze        # macOS clipboard
+cat big.log | clsaver logs
+```
+
+Windows PowerShell equivalent:
+
+```powershell
+Get-Content prompt.txt | clsaver compress
+Get-Clipboard | clsaver analyze
+```
+
+Note: the Windows commands follow standard Cargo/PowerShell behaviour but
+have not yet been verified on a Windows machine — reports welcome.
+
 ## Usage
 
 ```bash
