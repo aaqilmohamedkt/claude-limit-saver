@@ -177,6 +177,12 @@ cat chat-export.txt | clsaver summarize > brief.md
 
 # Check a big log before pasting it
 clsaver analyze big-log.txt
+clsaver analyze --json big-log.txt   # machine-readable, for scripts/CI
+
+# Which turns are eating your Claude Code limit?
+clsaver estimate --transcript ~/.claude/projects/<project>/<session>.jsonl
+# Try it on the bundled fixture first:
+clsaver estimate --transcript examples/sample-transcript.jsonl
 
 # Split a huge file into 4000-token chunks
 clsaver chunk huge-file.txt --max-tokens 4000
