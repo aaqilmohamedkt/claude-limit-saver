@@ -153,3 +153,52 @@ fn invalid_mode_and_model_fail_loudly() {
     );
     assert!(ok.status.success());
 }
+
+#[test]
+fn unknown_flags_and_bad_numbers_fail_loudly() {
+    // Unknown flags and non-numeric/zero numeric values used to be
+    // silently ignored, running with defaults and exit 0.
+    for (args, needle) in [
+        (
+            vec!["compress", "--bogus-flag"],
+            "unknown flag '--bogus-flag'",
+        ),
+        (
+            vec!["chunk", "--max-tokens", "bogus"],
+            "invalid --max-tokens 'bogus'",
+        ),
+        (
+            vec!["chunk", "--max-tokens", "0"],
+            "invalid --max-tokens '0'",
+        ),
+        (
+            vec!["budget", "show", "--limit", "-5"],
+            "invalid --limit '-5'",
+        ),
+        (vec!["compress", "-o"], "invalid -o: missing value"),
+        (
+            vec!["analyze", "--json=true"],
+            "invalid --json: takes no value",
+        ),
+    ] {
+        let out = run(&args, b"hello world this is a test prompt\n");
+        assert!(!out.status.success(), "{args:?} should fail");
+        assert!(out.stdout.is_empty(), "{args:?} stdout not empty");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(needle), "{args:?}: {stderr}");
+    }
+    // `--flag=value` form works and is honoured, not ignored.
+    let ok = run(
+        &["chunk", "--max-tokens=2"],
+        b"hello world this is a test prompt with several words in it\n",
+    );
+    assert!(ok.status.success());
+    assert!(
+        String::from_utf8_lossy(&ok.stderr).contains("at most ~2 tokens"),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let bad = run(&["compress", "--mode=bogus"], b"hello world\n");
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("invalid --mode 'bogus'"));
+}

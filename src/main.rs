@@ -38,29 +38,99 @@ fn print_help() {
     );
 }
 
+const VALUE_FLAGS: &[&str] = &[
+    "-o",
+    "--mode",
+    "--lang",
+    "--max-tokens",
+    "--limit",
+    "--file",
+    "--model",
+    "--config",
+    "--interval-ms",
+    "--max-runs",
+];
+const BOOL_FLAGS: &[&str] = &[
+    "--copy",
+    "--clipboard",
+    "--auto",
+    "--json",
+    "--transcript",
+    "--help",
+    "-h",
+    "--version",
+    "-V",
+];
+
 fn flag_value(args: &[String], flag: &str) -> Option<String> {
-    args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+    // Both `--flag value` and `--flag=value` forms.
+    for (i, a) in args.iter().enumerate() {
+        if a == flag {
+            return args.get(i + 1).cloned();
+        }
+        if let Some(v) = a.strip_prefix(flag).and_then(|r| r.strip_prefix('=')) {
+            return Some(v.to_string());
+        }
+    }
+    None
 }
 fn has_flag(args: &[String], flag: &str) -> bool {
-    args.iter().any(|a| a == flag)
+    args.iter()
+        .any(|a| a == flag || a.starts_with(&format!("{flag}=")))
+}
+
+/// Unknown flags, missing values and `--bool=value` used to be silently
+/// ignored, so a typo ran the command with defaults and exit 0.
+fn validate_args(args: &[String]) {
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "-" || !a.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        let (name, attached) = match a.split_once('=') {
+            Some((n, v)) => (n, Some(v)),
+            None => (a.as_str(), None),
+        };
+        if VALUE_FLAGS.contains(&name) {
+            if attached.is_none() {
+                if i + 1 >= args.len() {
+                    eprintln!("clsaver: invalid {name}: missing value");
+                    exit(1);
+                }
+                i += 1; // skip the value
+            }
+        } else if BOOL_FLAGS.contains(&name) {
+            if attached.is_some() {
+                eprintln!("clsaver: invalid {name}: takes no value");
+                exit(1);
+            }
+        } else {
+            eprintln!("clsaver: unknown flag '{name}' (see clsaver --help)");
+            exit(1);
+        }
+        i += 1;
+    }
+}
+
+/// Numeric flags must be positive integers; `bogus`/`0` used to fall
+/// back to defaults (or a 0-token chunk size) with exit 0.
+fn usize_flag(args: &[String], flag: &str) -> Option<usize> {
+    let raw = flag_value(args, flag)?;
+    match raw.parse::<usize>() {
+        Ok(n) if n > 0 => Some(n),
+        _ => {
+            eprintln!("clsaver: invalid {flag} '{raw}' (expected a positive number)");
+            exit(1);
+        }
+    }
 }
 fn positionals(args: &[String]) -> Vec<String> {
-    let value_flags = [
-        "-o",
-        "--mode",
-        "--lang",
-        "--max-tokens",
-        "--limit",
-        "--file",
-        "--model",
-        "--config",
-        "--interval-ms",
-        "--max-runs",
-    ];
     let mut out = Vec::new();
     let mut i = 0;
     while i < args.len() {
-        if value_flags.contains(&args[i].as_str()) {
+        if VALUE_FLAGS.contains(&args[i].as_str()) {
             i += 2;
         } else if args[i].starts_with('-') && args[i] != "-" {
             i += 1;
@@ -234,9 +304,7 @@ fn budget_command(args: &[String], cfg: &Config) {
     let path =
         flag_value(args, "--file").unwrap_or_else(|| ".claude-limit-saver-budget.txt".to_string());
     let model = model_of(args, cfg);
-    let limit_flag = flag_value(args, "--limit")
-        .and_then(|v| v.parse::<usize>().ok())
-        .or_else(|| model.map(|m| m.planning_budget()));
+    let limit_flag = usize_flag(args, "--limit").or_else(|| model.map(|m| m.planning_budget()));
     let action = positionals(args)
         .first()
         .cloned()
@@ -318,10 +386,8 @@ fn watch_command(args: &[String], cfg: &Config) {
         exit(1);
     });
     let mode = mode_of(args, cfg);
-    let interval = flag_value(args, "--interval-ms")
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(500);
-    let max_runs = flag_value(args, "--max-runs").and_then(|v| v.parse::<usize>().ok());
+    let interval = usize_flag(args, "--interval-ms").unwrap_or(500) as u64;
+    let max_runs = usize_flag(args, "--max-runs");
     eprintln!(
         "clsaver watch: {} (mode {}, Ctrl-C to stop)",
         file,
@@ -356,6 +422,7 @@ fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     let command = args.first().map(|s| s.as_str()).unwrap_or("help");
     let rest: Vec<String> = args.iter().skip(1).cloned().collect();
+    validate_args(&rest);
     let cfg = load_config(&rest);
     let mode = mode_of(&rest, &cfg);
 
@@ -514,9 +581,7 @@ fn main() {
         }
         "chunk" => {
             let text = read_input(&rest);
-            let max_tokens = flag_value(&rest, "--max-tokens")
-                .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(cfg.max_tokens);
+            let max_tokens = usize_flag(&rest, "--max-tokens").unwrap_or(cfg.max_tokens);
             let chunks = chunk_text(&text, max_tokens);
             eprintln!(
                 "clsaver: split into {} chunk(s) of at most ~{} tokens.",
