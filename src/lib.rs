@@ -284,7 +284,11 @@ pub fn summarize_prep(text: &str) -> String {
             if in_code {
                 code_blocks.push(format!(
                     "code block ({}) — {} lines",
-                    if code_lang.is_empty() { "plain" } else { &code_lang },
+                    if code_lang.is_empty() {
+                        "plain"
+                    } else {
+                        &code_lang
+                    },
                     code_lines
                 ));
                 code_lines = 0;
@@ -317,7 +321,11 @@ pub fn summarize_prep(text: &str) -> String {
     if in_code {
         code_blocks.push(format!(
             "code block ({}) — {} lines (unclosed fence)",
-            if code_lang.is_empty() { "plain" } else { &code_lang },
+            if code_lang.is_empty() {
+                "plain"
+            } else {
+                &code_lang
+            },
             code_lines
         ));
     }
@@ -344,11 +352,22 @@ pub fn summarize_prep(text: &str) -> String {
     };
 
     section(&mut out, "Topics / headings", &headings, 30);
-    section(&mut out, "Key points, decisions, TODOs, errors", &key_lines, 60);
+    section(
+        &mut out,
+        "Key points, decisions, TODOs, errors",
+        &key_lines,
+        60,
+    );
     section(&mut out, "Open questions", &questions, 20);
-    section(&mut out, "Code shared (re-paste only what is still needed)", &code_blocks, 30);
+    section(
+        &mut out,
+        "Code shared (re-paste only what is still needed)",
+        &code_blocks,
+        30,
+    );
 
-    if headings.is_empty() && key_lines.is_empty() && questions.is_empty() && code_blocks.is_empty() {
+    if headings.is_empty() && key_lines.is_empty() && questions.is_empty() && code_blocks.is_empty()
+    {
         out.push_str("No headings, decisions, questions, or code blocks found. Try `clsaver compress` instead.\n");
     }
     out
