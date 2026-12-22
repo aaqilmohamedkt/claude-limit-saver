@@ -19,6 +19,8 @@ your machine.
 cargo install claude-limit-saver
 ```
 
+![clsaver terminal preview: analyze saves 44.1% safe / 58.0% aggressive, benchmark 87.8% total](assets/terminal-preview.png)
+
 ## Demo
 
 Real output on [`examples/verbose-prompt.txt`](examples/verbose-prompt.txt) — a
