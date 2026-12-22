@@ -60,3 +60,33 @@ fn invalid_utf8_file_and_stdin_exit_nonzero() {
     assert!(stderr.contains("cannot read stdin"), "{stderr}");
     assert!(stderr.contains("UTF-8"), "{stderr}");
 }
+
+#[test]
+fn analyze_json_is_machine_readable_only() {
+    let input = "please please please help me with this very very long prompt\n".repeat(20);
+    let out = run(&["analyze", "--json"], input.as_bytes());
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let line = stdout.trim();
+    assert_eq!(line.lines().count(), 1, "{stdout}");
+    for key in [
+        "\"original_tokens\":",
+        "\"safe_tokens\":",
+        "\"safe_saved_tokens\":",
+        "\"safe_saved_percent\":",
+        "\"aggressive_tokens\":",
+        "\"aggressive_saved_percent\":",
+        "\"warnings\":[",
+    ] {
+        assert!(line.contains(key), "missing {key} in {line}");
+    }
+    // Round-trip through clsaver's own JSON compactor: must be valid JSON.
+    let check = run(&["json"], line.as_bytes());
+    assert!(
+        check.status.success(),
+        "analyze --json output is not valid JSON: {line}"
+    );
+    // Human output unchanged without the flag.
+    let human = run(&["analyze"], input.as_bytes());
+    assert!(String::from_utf8_lossy(&human.stdout).contains("Original:"));
+}

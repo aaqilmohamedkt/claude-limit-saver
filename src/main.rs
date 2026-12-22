@@ -21,7 +21,7 @@ fn print_help() {
          \x20 clsaver diff      <old> <new>               Diff-only context for follow-ups\n\
          \x20 clsaver cache     [file]                    Prompt-cache structure: stable prefix first\n\
          \x20 clsaver estimate  [file] [--model sonnet]   Estimate tokens (+ model budget context)\n\
-         \x20 clsaver analyze   [file]                    Safe vs aggressive savings + warnings\n\
+         \x20 clsaver analyze   [file] [--json]           Safe vs aggressive savings + warnings\n\
          \x20 clsaver summarize [file]                    Smart brief: decisions/files/errors/next steps\n\
          \x20 clsaver chunk     [file] [--max-tokens N]   Split huge paste into safe chunks\n\
          \x20 clsaver benchmark [file]                    Savings benchmark (built-in samples or file)\n\
@@ -181,6 +181,22 @@ fn write_output(args: &[String], cfg: &Config, text: &str) {
         print!("{}", text);
         let _ = io::stdout().flush();
     }
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn report_savings(label: &str, before: &str, after: &str) {
@@ -420,24 +436,44 @@ fn main() {
             let report = analyze(&text);
             let agg = compress_with_mode(&text, Mode::Aggressive);
             let agg_tokens = estimate_tokens(&agg);
-            println!(
-                "Original:   ~{} tokens ({} chars)",
-                report.original_tokens, report.original_chars
-            );
-            println!(
-                "Safe:       ~{} tokens (saved {:.1}%)",
-                report.compressed_tokens, report.saved_percent
-            );
-            println!(
-                "Aggressive: ~{} tokens (saved {:.1}%)",
-                agg_tokens,
-                pct_saved(report.original_tokens, agg_tokens)
-            );
-            for w in &report.warnings {
-                println!("Warning: {}", w);
-            }
-            if report.warnings.is_empty() {
-                println!("No warnings. This paste looks limit-friendly.");
+            if has_flag(&rest, "--json") {
+                let warnings: Vec<String> = report
+                    .warnings
+                    .iter()
+                    .map(|w| format!("\"{}\"", json_escape(w)))
+                    .collect();
+                println!(
+                    "{{\"original_tokens\":{},\"original_chars\":{},\"safe_tokens\":{},\"safe_saved_tokens\":{},\"safe_saved_percent\":{:.1},\"aggressive_tokens\":{},\"aggressive_saved_tokens\":{},\"aggressive_saved_percent\":{:.1},\"warnings\":[{}]}}",
+                    report.original_tokens,
+                    report.original_chars,
+                    report.compressed_tokens,
+                    report.saved_tokens,
+                    report.saved_percent,
+                    agg_tokens,
+                    report.original_tokens.saturating_sub(agg_tokens),
+                    pct_saved(report.original_tokens, agg_tokens),
+                    warnings.join(",")
+                );
+            } else {
+                println!(
+                    "Original:   ~{} tokens ({} chars)",
+                    report.original_tokens, report.original_chars
+                );
+                println!(
+                    "Safe:       ~{} tokens (saved {:.1}%)",
+                    report.compressed_tokens, report.saved_percent
+                );
+                println!(
+                    "Aggressive: ~{} tokens (saved {:.1}%)",
+                    agg_tokens,
+                    pct_saved(report.original_tokens, agg_tokens)
+                );
+                for w in &report.warnings {
+                    println!("Warning: {}", w);
+                }
+                if report.warnings.is_empty() {
+                    println!("No warnings. This paste looks limit-friendly.");
+                }
             }
         }
         "summarize" => {
