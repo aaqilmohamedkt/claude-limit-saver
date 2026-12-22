@@ -1354,7 +1354,7 @@ mod tests {
         assert_eq!(raw.trim(), \"{\"c\":\"a\\u0002b\"}\");
         // Bad escapes are errors, never silently accepted.
         assert!(compact_json(\"{\"c\":\"\\x\"}\", Mode::Safe).is_err());
-        assert!(compact_json(\"{\"c\":\"\\u00zz\"}\", Mode::Safe).is_err());
+        assert!(compact_json(\"{\"c\":\"\\\u00zz\"}\", Mode::Safe).is_err());
     }
 
     #[test]
