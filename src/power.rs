@@ -418,7 +418,7 @@ pub fn dedup_logs(text: &str) -> String {
             flush(&mut order, &counts, &example, &mut out);
             counts.clear();
             example.clear();
-            out.append(&mut frames);
+            out.extend(frames.drain(..));
             if frame_omitted > 0 {
                 out.push(format!("  ... {} more stack frames omitted", frame_omitted));
                 frame_omitted = 0;
@@ -596,7 +596,7 @@ impl<'a> Parser<'a> {
                             if (0xD800..0xDC00).contains(&code) {
                                 // High surrogate: combine with a following
                                 // \uDC00-\uDFFF low surrogate (e.g. emoji
-                                // written as \\ud83d\\ude00). A lone surrogate
+                                // written as \ud83d\ude00). A lone surrogate
                                 // becomes U+FFFD instead of corrupting output.
                                 let low = if self.b.get(self.i) == Some(&b'\\')
                                     && self.b.get(self.i + 1) == Some(&b'u')
@@ -759,6 +759,235 @@ pub fn compact_json(text: &str, mode: Mode) -> Result<String, String> {
     Ok(out)
 }
 
+/// One conversation turn found in a Claude Code transcript (JSONL).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranscriptTurn {
+    pub role: String,
+    pub tokens: usize,
+    pub chars: usize,
+}
+
+/// Token estimate for a whole Claude Code transcript.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranscriptReport {
+    pub turns: Vec<TranscriptTurn>,
+    pub total_tokens: usize,
+    pub user_tokens: usize,
+    pub assistant_tokens: usize,
+    pub other_tokens: usize,
+    /// Lines with no message content (summaries, metadata) that were skipped.
+    pub skipped_lines: usize,
+    /// Recorded `usage` totals from the transcript itself, when present.
+    pub recorded_input_tokens: usize,
+    pub recorded_output_tokens: usize,
+    /// Estimated tokens if the conversation were replaced by a smart brief.
+    pub summary_tokens: usize,
+}
+
+fn json_get<'a>(v: &'a Json, key: &str) -> Option<&'a Json> {
+    match v {
+        Json::Obj(pairs) => pairs.iter().find(|(k, _)| k == key).map(|(_, val)| val),
+        _ => None,
+    }
+}
+fn json_str<'a>(v: &'a Json, key: &str) -> Option<&'a str> {
+    match json_get(v, key) {
+        Some(Json::Str(s)) => Some(s),
+        _ => None,
+    }
+}
+fn json_num(v: &Json, key: &str) -> usize {
+    match json_get(v, key) {
+        Some(Json::Num(n)) => n.parse::<f64>().map(|f| f.max(0.0) as usize).unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// Collect the human/model-visible text of a message `content` value:
+/// plain strings, text/thinking blocks, tool results, and tool inputs
+/// (serialized compactly, since that is roughly what gets sent).
+fn collect_content_text(v: &Json, out: &mut String) {
+    match v {
+        Json::Str(s) => {
+            out.push_str(s);
+            out.push('\n');
+        }
+        Json::Arr(items) => {
+            for item in items {
+                collect_content_text(item, out);
+            }
+        }
+        Json::Obj(_) => {
+            let mut handled = false;
+            for key in ["text", "thinking", "content"] {
+                if let Some(inner) = json_get(v, key) {
+                    collect_content_text(inner, out);
+                    handled = true;
+                }
+            }
+            if let Some(input) = json_get(v, "input") {
+                let mut serialized = String::new();
+                emit_json(input, &mut serialized);
+                out.push_str(&serialized);
+                out.push('\n');
+                handled = true;
+            }
+            if !handled {
+                // Unknown block shape: count its compact form rather than
+                // silently under-reporting the turn.
+                let mut serialized = String::new();
+                emit_json(v, &mut serialized);
+                out.push_str(&serialized);
+                out.push('\n');
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Estimate token usage from a Claude Code transcript (JSONL, one JSON
+/// object per line, as written under ~/.claude/projects/). Turns are
+/// split by role; malformed lines are a clear error naming the line,
+/// while metadata lines without message content are skipped and counted.
+pub fn estimate_transcript(text: &str) -> Result<TranscriptReport, String> {
+    let mut turns = Vec::new();
+    let mut skipped_lines = 0usize;
+    let mut recorded_input_tokens = 0usize;
+    let mut recorded_output_tokens = 0usize;
+    let mut all_text = String::new();
+    for (idx, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut parser = Parser {
+            b: line.as_bytes(),
+            i: 0,
+        };
+        let value = parser
+            .value()
+            .map_err(|e| format!("line {}: {}", idx + 1, e))?;
+        parser.ws();
+        if parser.i < parser.b.len() {
+            return Err(format!(
+                "line {}: trailing characters after JSON value",
+                idx + 1
+            ));
+        }
+        let message = json_get(&value, "message").unwrap_or(&value);
+        let Some(content) = json_get(message, "content") else {
+            skipped_lines += 1;
+            continue;
+        };
+        let role = json_str(message, "role")
+            .or_else(|| json_str(&value, "type"))
+            .unwrap_or("other")
+            .to_string();
+        let mut turn_text = String::new();
+        collect_content_text(content, &mut turn_text);
+        if let Some(usage) = json_get(message, "usage") {
+            recorded_input_tokens += json_num(usage, "input_tokens")
+                + json_num(usage, "cache_creation_input_tokens")
+                + json_num(usage, "cache_read_input_tokens");
+            recorded_output_tokens += json_num(usage, "output_tokens");
+        }
+        all_text.push_str(&turn_text);
+        turns.push(TranscriptTurn {
+            role,
+            tokens: estimate_tokens(&turn_text),
+            chars: turn_text.chars().count(),
+        });
+    }
+    if turns.is_empty() {
+        return Err(
+            "no conversation turns found (expected Claude Code JSONL with message.content)".into(),
+        );
+    }
+    let sum_role = |name: &str| {
+        turns
+            .iter()
+            .filter(|t| t.role == name)
+            .map(|t| t.tokens)
+            .sum::<usize>()
+    };
+    let user_tokens = sum_role("user");
+    let assistant_tokens = sum_role("assistant");
+    let total_tokens: usize = turns.iter().map(|t| t.tokens).sum();
+    Ok(TranscriptReport {
+        summary_tokens: estimate_tokens(&summarize_smart(&all_text)),
+        other_tokens: total_tokens.saturating_sub(user_tokens + assistant_tokens),
+        turns,
+        total_tokens,
+        user_tokens,
+        assistant_tokens,
+        skipped_lines,
+        recorded_input_tokens,
+        recorded_output_tokens,
+    })
+}
+
+/// Human-readable transcript report: per-turn, role split, largest turns,
+/// recorded usage when the transcript carries it, and a summarize tip.
+pub fn format_transcript_report(report: &TranscriptReport) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "Transcript: {} turn(s), ~{} tokens total (estimates, not billing)\n",
+        report.turns.len(),
+        report.total_tokens
+    ));
+    for (i, turn) in report.turns.iter().enumerate() {
+        out.push_str(&format!(
+            "  {:>3}. {:<9} ~{} tokens ({} chars)\n",
+            i + 1,
+            turn.role,
+            turn.tokens,
+            turn.chars
+        ));
+    }
+    out.push_str(&format!(
+        "Split: user ~{}, assistant ~{}",
+        report.user_tokens, report.assistant_tokens
+    ));
+    if report.other_tokens > 0 {
+        out.push_str(&format!(", other ~{}", report.other_tokens));
+    }
+    out.push('\n');
+    if report.recorded_input_tokens > 0 || report.recorded_output_tokens > 0 {
+        out.push_str(&format!(
+            "Recorded usage in transcript: {} input + {} output tokens\n",
+            report.recorded_input_tokens, report.recorded_output_tokens
+        ));
+    }
+    if report.skipped_lines > 0 {
+        out.push_str(&format!(
+            "Skipped {} metadata line(s) with no message content.\n",
+            report.skipped_lines
+        ));
+    }
+    let mut largest: Vec<(usize, &TranscriptTurn)> = report.turns.iter().enumerate().collect();
+    largest.sort_by_key(|(_, t)| std::cmp::Reverse(t.tokens));
+    let top: Vec<String> = largest
+        .iter()
+        .take(3)
+        .filter(|(_, t)| t.tokens > 0)
+        .map(|(i, t)| format!("#{} {} ~{}", i + 1, t.role, t.tokens))
+        .collect();
+    if !top.is_empty() {
+        out.push_str(&format!(
+            "Largest turns (trim/summarize these first): {}\n",
+            top.join(", ")
+        ));
+    }
+    if report.summary_tokens > 0 && report.summary_tokens < report.total_tokens {
+        out.push_str(&format!(
+            "Tip: a smart brief of this chat is ~{} tokens ({:.1}% smaller) — `clsaver summarize` then start a fresh chat.\n",
+            report.summary_tokens,
+            pct_saved(report.total_tokens, report.summary_tokens)
+        ));
+    }
+    out
+}
+
 /// Diff-only context: only changed lines (+ small context) between two
 /// versions, so a follow-up message costs a fraction of re-pasting a file.
 pub fn diff_context(old: &str, new: &str, context: usize) -> String {
@@ -841,19 +1070,19 @@ pub fn diff_context(old: &str, new: &str, context: usize) -> String {
                 context.min(run - before)
             };
             if run > before + after {
-                for (_, line) in &ops[start..start + before] {
-                    out.push_str(&format!("  {}\n", line));
+                for k in start..start + before {
+                    out.push_str(&format!("  {}\n", ops[k].1));
                 }
                 out.push_str(&format!(
                     "  ... {} unchanged lines omitted ...\n",
                     run - before - after
                 ));
-                for (_, line) in &ops[i - after..i] {
-                    out.push_str(&format!("  {}\n", line));
+                for k in i - after..i {
+                    out.push_str(&format!("  {}\n", ops[k].1));
                 }
             } else {
-                for (_, line) in &ops[start..i] {
-                    out.push_str(&format!("  {}\n", line));
+                for k in start..i {
+                    out.push_str(&format!("  {}\n", ops[k].1));
                 }
             }
         } else {
@@ -1343,7 +1572,7 @@ mod tests {
             out.trim(),
             "{\"ctrl\":\"a\\u0001b\\u001fc\\u0008d\\u000ce\",\"q\":\"\\\"x\\\\\",\"nl\":\"a\\nb\\tc\\rd\"}"
         );
-        // Surrogate pairs combine into the real character, and a
+        // Surrogate pairs combine into the real character (😀), and a
         // lone surrogate degrades to U+FFFD rather than invalid output.
         let emoji = compact_json("{\"e\":\"\\ud83d\\ude00\"}", Mode::Safe).unwrap();
         assert_eq!(emoji.trim(), "{\"e\":\"\u{1f600}\"}");
@@ -1412,6 +1641,40 @@ mod tests {
         assert!(s.contains("src/auth.rs"));
         assert!(s.contains("## Errors"));
         assert!(s.contains("## Next steps"));
+    }
+
+    #[test]
+    fn transcript_estimate_splits_roles_and_usage() {
+        let text = concat!(
+            "{\"type\":\"summary\",\"summary\":\"old chat\"}\n",
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"please fix the login bug in src/auth.rs it fails every time\"}}\n",
+            "{\"type\":\"assistant\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"The token check in src/auth.rs expired early.\"},{\"type\":\"tool_use\",\"name\":\"Read\",\"input\":{\"file_path\":\"src/auth.rs\"}}],\"usage\":{\"input_tokens\":1200,\"output_tokens\":300,\"cache_read_input_tokens\":800}}}\n",
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"content\":\"file contents here with plenty of words to count tokens from\"}]}}\n",
+        );
+        let report = estimate_transcript(text).unwrap();
+        assert_eq!(report.turns.len(), 3);
+        assert_eq!(report.skipped_lines, 1);
+        assert_eq!(report.recorded_input_tokens, 2000);
+        assert_eq!(report.recorded_output_tokens, 300);
+        assert!(report.user_tokens > 0 && report.assistant_tokens > 0);
+        assert_eq!(
+            report.total_tokens,
+            report.user_tokens + report.assistant_tokens + report.other_tokens
+        );
+        let formatted = format_transcript_report(&report);
+        assert!(formatted.contains("3 turn(s)"));
+        assert!(formatted.contains("Largest turns"));
+        assert!(formatted.contains("Recorded usage"));
+    }
+
+    #[test]
+    fn transcript_malformed_line_is_clear_error() {
+        let err = estimate_transcript(
+            "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hi\"}}\nnot json\n",
+        )
+        .unwrap_err();
+        assert!(err.contains("line 2"), "{err}");
+        assert!(estimate_transcript("{\"type\":\"summary\"}\n").is_err());
     }
 
     #[test]

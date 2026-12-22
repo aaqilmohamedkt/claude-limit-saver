@@ -20,7 +20,7 @@ fn print_help() {
          \x20 clsaver json      [file] [--mode aggressive] Compact JSON (aggressive prunes null/empty)\n\
          \x20 clsaver diff      <old> <new>               Diff-only context for follow-ups\n\
          \x20 clsaver cache     [file]                    Prompt-cache structure: stable prefix first\n\
-         \x20 clsaver estimate  [file] [--model sonnet]   Estimate tokens (+ model budget context)\n\
+         \x20 clsaver estimate  [file] [--model sonnet] [--transcript]  Estimate tokens; --transcript = Claude Code JSONL per-turn report\n\
          \x20 clsaver analyze   [file] [--json]           Safe vs aggressive savings + warnings\n\
          \x20 clsaver summarize [file]                    Smart brief: decisions/files/errors/next steps\n\
          \x20 clsaver chunk     [file] [--max-tokens N]   Split huge paste into safe chunks\n\
@@ -418,6 +418,16 @@ fn main() {
         }
         "estimate" => {
             let text = read_input(&rest);
+            if has_flag(&rest, "--transcript") {
+                match estimate_transcript(&text) {
+                    Ok(report) => print!("{}", format_transcript_report(&report)),
+                    Err(e) => {
+                        eprintln!("clsaver: invalid transcript: {}", e);
+                        exit(1);
+                    }
+                }
+                return;
+            }
             let tokens = estimate_tokens(&text);
             println!("~{} tokens ({} characters)", tokens, text.chars().count());
             if let Some(m) = model_of(&rest, &cfg) {

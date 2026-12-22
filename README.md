@@ -99,7 +99,7 @@ rewrites fenced code blocks.
 | `clsaver json [--mode aggressive]` | JSON compaction; aggressive drops null/empty and truncates long strings/arrays with markers. |
 | `clsaver diff old new` | Diff-only context: send changed lines, not the whole file again. |
 | `clsaver cache` | Prompt-cache structure: stable prefix first, dynamic last, cacheable-token report. |
-| `clsaver estimate [--model opus]` | Token estimate with model context/budget context. |
+| `clsaver estimate [--model opus] [--transcript]` | Token estimate with model context/budget context. `--transcript` reads a Claude Code JSONL transcript: per-turn + user/assistant split, largest turns, recorded usage. |
 | `clsaver analyze [--json]` | Safe vs aggressive savings + huge-paste warnings; `--json` for scripting/CI. |
 | `clsaver summarize` | Smart brief: decisions, files, errors, next steps, questions, code inventory. |
 | `clsaver chunk` | Split a huge paste into safe, numbered chunks (`--max-tokens N`). |

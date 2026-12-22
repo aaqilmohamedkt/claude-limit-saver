@@ -90,3 +90,37 @@ fn analyze_json_is_machine_readable_only() {
     let human = run(&["analyze"], input.as_bytes());
     assert!(String::from_utf8_lossy(&human.stdout).contains("Original:"));
 }
+
+#[test]
+fn estimate_transcript_fixture_and_malformed() {
+    let fixture = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/examples/sample-transcript.jsonl"
+    );
+    let out = run(&["estimate", "--transcript", fixture], b"");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for needle in [
+        "4 turn(s)",
+        "Split: user ~",
+        "assistant ~",
+        "Largest turns",
+        "Recorded usage in transcript: 4450 input + 370 output",
+        "Skipped 1 metadata line(s)",
+    ] {
+        assert!(stdout.contains(needle), "missing {needle} in {stdout}");
+    }
+    // stdin works too, and a malformed line fails loudly with its line number.
+    let bad = run(
+        &["estimate", "--transcript"],
+        b"{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"hi there friend\"}}\n{broken\n",
+    );
+    assert!(!bad.status.success());
+    assert!(bad.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(stderr.contains("invalid transcript: line 2"), "{stderr}");
+}
