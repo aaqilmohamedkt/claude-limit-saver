@@ -1036,7 +1036,7 @@ impl Config {
     }
     pub fn to_file_text(&self) -> String {
         format!(
-            "# clsaver config\nmode = \"{}\"\nmodel = \"{}\"\nmax_tokens = {}\ncopy = {}\n",
+            "# clsaver config\nmode = "{}\"\nmodel = "{}\"\nmax_tokens = {}\ncopy = {}\n",
             self.mode.name(),
             self.model.map(|m| m.name()).unwrap_or("sonnet"),
             self.max_tokens,
@@ -1292,7 +1292,7 @@ mod tests {
 
     #[test]
     fn minify_code_strips_comments_keeps_strings() {
-        let code = "// header\nfn main() { // inline\n    let url = \"https://x.com // not comment\";\n\n\n    println!(\"{}\", url); /* block */\n}\n";
+        let code = "// header\nfn main() { // inline\n    let url = \"https://x.com // not comment\";\n\n\n    println!(\"{}", url); /* block */\n}\n";
         let out = minify_code(code, "rust");
         assert!(!out.contains("header"));
         assert!(out.contains("https://x.com // not comment"));
@@ -1335,26 +1335,26 @@ mod tests {
     fn json_escaping_golden() {
         // Control chars, quote and backslash round-trip as valid escapes.
         let out = compact_json(
-            \"{\"ctrl\":\"a\\u0001b\\u001fc\\u0008d\\u000ce\",\"q\":\"\\\"x\\\\\",\"nl\":\"a\\nb\\tc\\rd\"}\",
+            "{\"ctrl\":\"a\\u0001b\\u001fc\\u0008d\\u000ce\",\"q\":\"\\\"x\\\\\",\"nl\":\"a\\nb\\tc\\rd\"}\",
             Mode::Safe,
         )
         .unwrap();
         assert_eq!(
             out.trim(),
-            \"{\"ctrl\":\"a\\u0001b\\u001fc\\u0008d\\u000ce\",\"q\":\"\\\"x\\\\\",\"nl\":\"a\\nb\\tc\\rd\"}\"
+            "{\"ctrl\":\"a\\u0001b\\u001fc\\u0008d\\u000ce\",\"q\":\"\\\"x\\\\\",\"nl\":\"a\\nb\\tc\\rd\"}"
         );
         // Surrogate pairs combine into the real character, and a
         // lone surrogate degrades to U+FFFD rather than invalid output.
-        let emoji = compact_json(\"{\"e\":\"\\ud83d\\ude00\"}\", Mode::Safe).unwrap();
-        assert_eq!(emoji.trim(), \"{\"e\":\"\u{1f600}\"}\");
-        let lone = compact_json(\"{\"e\":\"\\ud83dx\"}\", Mode::Safe).unwrap();
-        assert_eq!(lone.trim(), \"{\"e\":\"\u{fffd}x\"}\");
+        let emoji = compact_json("{\"e\":\"\\ud83d\\ude00\"}", Mode::Safe).unwrap();
+        assert_eq!(emoji.trim(), "{\"e\":\"\u{1f600}\"}");
+        let lone = compact_json("{\"e\":\"\\ud83dx\"}", Mode::Safe).unwrap();
+        assert_eq!(lone.trim(), "{\"e\":\"\u{fffd}x\"}");
         // Raw control characters inside a string are re-escaped on emit.
-        let raw = compact_json(\"{\"c\":\"a\u{0002}b\"}\", Mode::Safe).unwrap();
-        assert_eq!(raw.trim(), \"{\"c\":\"a\\u0002b\"}\");
+        let raw = compact_json("{\"c\":\"a\u{0002}b\"}", Mode::Safe).unwrap();
+        assert_eq!(raw.trim(), "{\"c\":\"a\\u0002b\"}");
         // Bad escapes are errors, never silently accepted.
-        assert!(compact_json(\"{\"c\":\"\\x\"}\", Mode::Safe).is_err());
-        assert!(compact_json(\"{\"c\":\"\\\u00zz\"}\", Mode::Safe).is_err());
+        assert!(compact_json("{\"c\":\"\\x\"}", Mode::Safe).is_err());
+        assert!(compact_json("{\"c\":\"\\\u00zz\"}", Mode::Safe).is_err());
     }
 
     #[test]
