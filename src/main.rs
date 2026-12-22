@@ -151,8 +151,8 @@ fn read_input(args: &[String]) -> String {
         },
         _ => {
             let mut buf = String::new();
-            if io::stdin().read_to_string(&mut buf).is_err() {
-                eprintln!("clsaver: failed to read stdin");
+            if let Err(e) = io::stdin().read_to_string(&mut buf) {
+                eprintln!("clsaver: cannot read stdin: {}", e);
                 exit(1);
             }
             buf
