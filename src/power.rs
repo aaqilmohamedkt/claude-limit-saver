@@ -1434,6 +1434,267 @@ fn csharp_interpolated_end(
     None
 }
 
+/// One frame of a C#/F# interpolation hole that spans lines
+/// inside a verbatim/raw/triple-quoted body: hole code, a nested
+/// string body, a char literal, or a comment. The stack persists
+/// across lines, so a nested string closing on a later line
+/// cannot close the outer body early and desync following lines.
+#[derive(Clone, Copy)]
+enum CsHoleFrame {
+    Code {
+        depth: usize,
+        close_braces: usize,
+        fsharp: bool,
+    },
+    Verbatim {
+        interpolated: bool,
+        fsharp: bool,
+    },
+    Raw {
+        quotes: usize,
+        dollars: usize,
+        fsharp: bool,
+    },
+    TripleFs {
+        interpolated: bool,
+    },
+    Regular {
+        interpolated: bool,
+        fsharp: bool,
+    },
+    Char,
+    BlockComment,
+    ParenComment(usize),
+}
+
+/// Scan C#/F# hole content in `chars` from `start`, updating
+/// `stack`; returns where the outermost hole closed, or
+/// `chars.len()` if still open at line end. Everything scanned
+/// is copied verbatim by the caller; this only tracks state.
+/// A `//` comment in hole code runs to the line end.
+fn cs_hole_scan(chars: &[char], start: usize, stack: &mut Vec<CsHoleFrame>) -> usize {
+    let mut j = start;
+    while j < chars.len() && !stack.is_empty() {
+        let c = chars[j];
+        let next = chars.get(j + 1).copied();
+        match *stack.last().unwrap() {
+            CsHoleFrame::BlockComment => {
+                if c == '*' && next == Some('/') {
+                    stack.pop();
+                    j += 2;
+                } else {
+                    j += 1;
+                }
+            }
+            CsHoleFrame::ParenComment(depth) => {
+                if c == '(' && next == Some('*') {
+                    *stack.last_mut().unwrap() = CsHoleFrame::ParenComment(depth + 1);
+                    j += 2;
+                } else if c == '*' && next == Some(')') {
+                    if depth == 1 {
+                        stack.pop();
+                    } else {
+                        *stack.last_mut().unwrap() = CsHoleFrame::ParenComment(depth - 1);
+                    }
+                    j += 2;
+                } else {
+                    j += 1;
+                }
+            }
+            CsHoleFrame::Verbatim {
+                interpolated,
+                fsharp,
+            } => {
+                if interpolated
+                    && ((c == '{' && next == Some('{')) || (c == '}' && next == Some('}')))
+                {
+                    j += 2;
+                } else if interpolated && c == '{' {
+                    stack.push(CsHoleFrame::Code {
+                        depth: 0,
+                        close_braces: 1,
+                        fsharp,
+                    });
+                    j += 1;
+                } else if c == '"' && next == Some('"') {
+                    j += 2;
+                } else if c == '"' {
+                    stack.pop();
+                    j += 1;
+                } else {
+                    j += 1;
+                }
+            }
+            CsHoleFrame::Raw {
+                quotes,
+                dollars,
+                fsharp,
+            } => {
+                if dollars > 0 && c == '{' {
+                    let run = chars[j..].iter().take_while(|c| **c == '{').count();
+                    if run >= dollars {
+                        stack.push(CsHoleFrame::Code {
+                            depth: run - dollars,
+                            close_braces: dollars,
+                            fsharp,
+                        });
+                    }
+                    j += run;
+                } else if c == '"' {
+                    let run = chars[j..].iter().take_while(|c| **c == '"').count();
+                    if run >= quotes {
+                        stack.pop();
+                    }
+                    j += run;
+                } else {
+                    j += 1;
+                }
+            }
+            CsHoleFrame::TripleFs { interpolated } => {
+                if interpolated
+                    && ((c == '{' && next == Some('{')) || (c == '}' && next == Some('}')))
+                {
+                    j += 2;
+                } else if interpolated && c == '{' {
+                    stack.push(CsHoleFrame::Code {
+                        depth: 0,
+                        close_braces: 1,
+                        fsharp: true,
+                    });
+                    j += 1;
+                } else if c == '"' && next == Some('"') && chars.get(j + 2) == Some(&'"') {
+                    stack.pop();
+                    j += 3;
+                } else {
+                    j += 1;
+                }
+            }
+            CsHoleFrame::Regular {
+                interpolated,
+                fsharp,
+            } => {
+                if c == '\\'
+                    || (interpolated
+                        && ((c == '{' && next == Some('{')) || (c == '}' && next == Some('}'))))
+                {
+                    j += 2;
+                } else if interpolated && c == '{' {
+                    stack.push(CsHoleFrame::Code {
+                        depth: 0,
+                        close_braces: 1,
+                        fsharp,
+                    });
+                    j += 1;
+                } else if c == '"' {
+                    stack.pop();
+                    j += 1;
+                } else {
+                    j += 1;
+                }
+            }
+            CsHoleFrame::Char => {
+                if c == '\\' {
+                    j += 2;
+                } else if c == '\'' {
+                    stack.pop();
+                    j += 1;
+                } else {
+                    j += 1;
+                }
+            }
+            CsHoleFrame::Code {
+                depth,
+                close_braces,
+                fsharp,
+            } => {
+                if c == '/' && next == Some('/') {
+                    return chars.len();
+                } else if c == '/' && next == Some('*') {
+                    stack.push(CsHoleFrame::BlockComment);
+                    j += 2;
+                } else if fsharp && c == '(' && next == Some('*') && chars.get(j + 2) != Some(&')')
+                {
+                    stack.push(CsHoleFrame::ParenComment(1));
+                    j += 2;
+                } else if let Some((kind, open_len, quotes, dollars)) =
+                    csharp_string_open(chars, j, fsharp)
+                {
+                    match csharp_string_end(chars, j + open_len, kind, quotes, fsharp, dollars) {
+                        Some(end) => j = end,
+                        None => {
+                            stack.push(match kind {
+                                0 => CsHoleFrame::Verbatim {
+                                    interpolated: false,
+                                    fsharp,
+                                },
+                                5 => CsHoleFrame::Verbatim {
+                                    interpolated: true,
+                                    fsharp,
+                                },
+                                7 => CsHoleFrame::TripleFs { interpolated: true },
+                                2 => CsHoleFrame::Regular {
+                                    interpolated: true,
+                                    fsharp,
+                                },
+                                _ => CsHoleFrame::Raw {
+                                    quotes,
+                                    dollars,
+                                    fsharp,
+                                },
+                            });
+                            j += open_len;
+                        }
+                    }
+                } else if c == '"' {
+                    match csharp_string_end(chars, j + 1, 3, 0, fsharp, 0) {
+                        Some(end) => j = end,
+                        None => {
+                            stack.push(CsHoleFrame::Regular {
+                                interpolated: false,
+                                fsharp,
+                            });
+                            j += 1;
+                        }
+                    }
+                } else if c == '\'' && !(fsharp && rust_lifetime(chars, j)) {
+                    match csharp_string_end(chars, j + 1, 4, 0, fsharp, 0) {
+                        Some(end) => j = end,
+                        None => {
+                            stack.push(CsHoleFrame::Char);
+                            j += 1;
+                        }
+                    }
+                } else if c == '{' {
+                    *stack.last_mut().unwrap() = CsHoleFrame::Code {
+                        depth: depth + 1,
+                        close_braces,
+                        fsharp,
+                    };
+                    j += 1;
+                } else if c == '}' && depth > 0 {
+                    *stack.last_mut().unwrap() = CsHoleFrame::Code {
+                        depth: depth - 1,
+                        close_braces,
+                        fsharp,
+                    };
+                    j += 1;
+                } else if c == '}' {
+                    let run = chars[j..].iter().take_while(|c| **c == '}').count();
+                    if run >= close_braces {
+                        stack.pop();
+                        j += close_braces;
+                    } else {
+                        j += run;
+                    }
+                } else {
+                    j += 1;
+                }
+            }
+        }
+    }
+    j
+}
+
 /// Code-aware minification preserving semantics: strips comments
 /// (string-aware for //, /* */, trailing #, markup `<!-- -->` and OCaml `(* *)`;
 /// JS regex literals, Rust raw strings, PHP heredocs, CSS
@@ -1583,6 +1844,8 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     let mut in_triple_fs: Option<bool> = None;
     // (quote count, `$` count) for a C# raw string body.
     let mut in_cs_raw: Option<(usize, usize)> = None;
+    // Interpolation hole spanning lines inside a C#/F# body.
+    let mut cs_hole: Vec<CsHoleFrame> = Vec::new();
     // (quote, escapes, interpolates `${...}` holes)
     let mut in_text_block: Option<(char, bool, bool)> = None;
     // Interpolation hole spanning lines inside a text block.
@@ -1693,6 +1956,16 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 i = end;
                 continue;
             }
+            if !cs_hole.is_empty() {
+                // Hole spanning lines inside a C#/F# body: scan
+                // as code (nested strings/comments tracked across
+                // lines) so a nested string closing later cannot
+                // close the outer body and truncate at a `//`.
+                let end = cs_hole_scan(&bytes, i, &mut cs_hole);
+                s.extend(&bytes[i..end]);
+                i = end;
+                continue;
+            }
             if block_depth > 0 {
                 if nested_block_lang && c == '/' && next == Some('*') {
                     block_depth += 1;
@@ -1748,15 +2021,27 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 // `{...}` hole is code — a nested string inside
                 // one must not close the body at its first quote,
                 // or a `//` inside the hole truncates the line.
-                // A hole that does not close on this line copies
-                // the rest of the line and stays in this state.
+                // A hole spanning lines is tracked as code across
+                // lines (cs_hole), not as literal body text.
                 if c == '{' && next == Some('{') || c == '}' && next == Some('}') {
                     s.extend(&bytes[i..i + 2]);
                     i += 2;
                 } else if c == '{' {
-                    let end = csharp_hole_end(&bytes, i + 1, fsharp, 1).unwrap_or(bytes.len());
-                    s.extend(&bytes[i..end]);
-                    i = end;
+                    match csharp_hole_end(&bytes, i + 1, fsharp, 1) {
+                        Some(end) => {
+                            s.extend(&bytes[i..end]);
+                            i = end;
+                        }
+                        None => {
+                            cs_hole.push(CsHoleFrame::Code {
+                                depth: 0,
+                                close_braces: 1,
+                                fsharp,
+                            });
+                            s.push(c);
+                            i += 1;
+                        }
+                    }
                 } else if c == '"' && next == Some('"') {
                     s.extend(&bytes[i..i + 2]);
                     i += 2;
@@ -1793,18 +2078,30 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 // body a `{...}` hole is code (`{{`/`}}` literal):
                 // a nested triple-quoted string inside one must
                 // not close the body early, or a `//` inside the
-                // hole truncates the line. A hole that does not
-                // close on this line copies the rest of the line
-                // and stays in this state.
+                // hole truncates the line. A hole spanning lines
+                // is tracked as code across lines (cs_hole), not
+                // as literal body text.
                 if interpolated
                     && ((c == '{' && next == Some('{')) || (c == '}' && next == Some('}')))
                 {
                     s.extend(&bytes[i..i + 2]);
                     i += 2;
                 } else if interpolated && c == '{' {
-                    let end = csharp_hole_end(&bytes, i + 1, true, 1).unwrap_or(bytes.len());
-                    s.extend(&bytes[i..end]);
-                    i = end;
+                    match csharp_hole_end(&bytes, i + 1, true, 1) {
+                        Some(end) => {
+                            s.extend(&bytes[i..end]);
+                            i = end;
+                        }
+                        None => {
+                            cs_hole.push(CsHoleFrame::Code {
+                                depth: 0,
+                                close_braces: 1,
+                                fsharp: true,
+                            });
+                            s.push(c);
+                            i += 1;
+                        }
+                    }
                 } else if c == '"' && next == Some('"') && bytes.get(i + 2) == Some(&'"') {
                     s.extend(&bytes[i..i + 3]);
                     i += 3;
@@ -1822,15 +2119,26 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 // `dollars` `{`s opens a hole scanned as code, so
                 // a nested raw string inside one cannot close the
                 // body early and truncate at a `//` in the hole.
-                // A hole that does not close on this line copies
-                // the rest of the line and stays in this state.
+                // A hole spanning lines is tracked as code across
+                // lines (cs_hole), not as literal body text.
                 if dollars > 0 && c == '{' {
                     let run = bytes[i..].iter().take_while(|c| **c == '{').count();
                     if run >= dollars {
-                        let end =
-                            csharp_hole_end(&bytes, i + run, false, dollars).unwrap_or(bytes.len());
-                        s.extend(&bytes[i..end]);
-                        i = end;
+                        match csharp_hole_end(&bytes, i + run, false, dollars) {
+                            Some(end) => {
+                                s.extend(&bytes[i..end]);
+                                i = end;
+                            }
+                            None => {
+                                cs_hole.push(CsHoleFrame::Code {
+                                    depth: run - dollars,
+                                    close_braces: dollars,
+                                    fsharp: false,
+                                });
+                                s.extend(&bytes[i..i + run]);
+                                i += run;
+                            }
+                        }
                     } else {
                         s.extend(&bytes[i..i + run]);
                         i += run;
@@ -4771,6 +5079,31 @@ mod tests {
         assert_eq!(
             minify_code(fs, "fsharp"),
             "let a = $\"\"\"url {m[\"\"\"x // y\"\"\"]}  end {{lit}} \"\"\";\nlet b = $\"\"\"\n    url {m[\"\"\"x // y\"\"\"]}  end\n    \"\"\";\nlet c = \"\"\"plain {not hole}  x\"\"\";\n"
+        );
+    }
+
+    #[test]
+    fn minify_multiline_csharp_holes_keep_nested_bodies() {
+        // A hole spanning lines in a C#/F# verbatim, raw or
+        // triple-quoted body fell back to literal body text, so a
+        // nested string closing on a later line closed the outer
+        // body early: `tail // not comment` was truncated at the
+        // `//` and the real comment after the string was kept.
+        // Holes are now tracked as code across lines.
+        let cs = "var s = $@\"\n{dict[$@\"\ninner // not comment\n\"]} tail // not comment\nend\";\nvar x = 1; // real comment\n";
+        assert_eq!(
+            minify_code(cs, "csharp"),
+            "var s = $@\"\n{dict[$@\"\ninner // not comment\n\"]} tail // not comment\nend\";\nvar x = 1;\n"
+        );
+        let raw = "var s = $\"\"\"\n{dict[$\"\"\"\ninner // not comment\n\"\"\"]} tail // not comment\nend\"\"\";\nvar x = 1; // real comment\n";
+        assert_eq!(
+            minify_code(raw, "csharp"),
+            "var s = $\"\"\"\n{dict[$\"\"\"\ninner // not comment\n\"\"\"]} tail // not comment\nend\"\"\";\nvar x = 1;\n"
+        );
+        let fs = "let s = $\"\"\"\n{dict[$\"\"\"\ninner // not comment\n\"\"\"]} tail // not comment\nend\"\"\"\nlet x = 1 // real comment\n";
+        assert_eq!(
+            minify_code(fs, "fsharp"),
+            "let s = $\"\"\"\n{dict[$\"\"\"\ninner // not comment\n\"\"\"]} tail // not comment\nend\"\"\"\nlet x = 1\n"
         );
     }
 
