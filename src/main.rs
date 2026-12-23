@@ -495,6 +495,16 @@ fn watch_command(args: &[String], cfg: &Config) {
 }
 
 fn main() {
+    // Rust ignores SIGPIPE, so `clsaver compress big.txt | head` used to
+    // panic with "failed printing to stdout: Broken pipe". Restore the
+    // default Unix behaviour: die quietly by SIGPIPE like other CLIs.
+    #[cfg(unix)]
+    unsafe {
+        extern "C" {
+            fn signal(signum: i32, handler: usize) -> usize;
+        }
+        signal(13, 0); // SIGPIPE, SIG_DFL
+    }
     let args: Vec<String> = env::args().skip(1).collect();
     let command = args.first().map(|s| s.as_str()).unwrap_or("help");
     let rest: Vec<String> = args.iter().skip(1).cloned().collect();

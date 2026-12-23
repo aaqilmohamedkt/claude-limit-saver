@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- Piping output into a command that exits early (e.g. `clsaver compress big.txt | head`) no longer panics with "failed printing to stdout: Broken pipe"; on Unix the process now ends quietly via SIGPIPE like other CLIs.
 - Deeply nested JSON (e.g. 100k nested `[`) now exits non-zero with `JSON nested deeper than 256 levels` on stderr instead of overflowing the stack and aborting; applies to `json` and `estimate --transcript`.
 - `chunk --max-tokens N` now honours small budgets instead of silently raising anything under 50 to 50 (while still reporting the requested number); oversized lines split at word boundaries so each chunk fits the stated budget.
 - `watch` on a missing/unreadable file now exits non-zero with the error on stderr instead of hanging forever with no output. A file deleted mid-watch still waits for it to return.

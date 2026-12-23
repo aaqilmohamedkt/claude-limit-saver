@@ -343,3 +343,27 @@ fn chunk_small_max_tokens_is_honoured() {
         String::from_utf8_lossy(&out.stderr)
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn broken_pipe_does_not_panic() {
+    // `clsaver compress big.txt | head` used to panic on EPIPE.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_clsaver"))
+        .args(["compress"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn clsaver");
+    drop(child.stdout.take()); // reader gone before output is written
+    let mut stdin = child.stdin.take().unwrap();
+    let input = "word ".repeat(200_000);
+    let writer = std::thread::spawn(move || {
+        let _ = stdin.write_all(input.as_bytes());
+    });
+    let out = child.wait_with_output().expect("wait clsaver");
+    let _ = writer.join();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("panicked"), "{stderr}");
+    assert!(!stderr.contains("Broken pipe"), "{stderr}");
+}
