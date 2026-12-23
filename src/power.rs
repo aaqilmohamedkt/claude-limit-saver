@@ -468,6 +468,142 @@ fn php_heredoc_label(bytes: &[char], i: usize) -> Option<String> {
     )
 }
 
+/// A C# string opener at `i`: verbatim `@"..."` (also `$@"`/`@$"`),
+/// raw `"""..."""` (3+ quotes, optional `$` prefix), or interpolated
+/// `$"..."`. Returns (kind, opener length, raw quote count).
+/// Kind: 0 verbatim, 1 raw, 2 interpolated.
+fn csharp_string_open(chars: &[char], i: usize) -> Option<(u8, usize, usize)> {
+    // Verbatim, optionally interpolated.
+    if chars[i] == '@' && chars.get(i + 1) == Some(&'"') {
+        return Some((0, 2, 0));
+    }
+    if ((chars[i] == '$' && chars.get(i + 1) == Some(&'@'))
+        || (chars[i] == '@' && chars.get(i + 1) == Some(&'$')))
+        && chars.get(i + 2) == Some(&'"')
+    {
+        return Some((0, 3, 0));
+    }
+    // Raw: optional `$`s then 3+ quotes.
+    let mut j = i;
+    while chars.get(j) == Some(&'$') {
+        j += 1;
+    }
+    let quotes = chars[j..].iter().take_while(|c| **c == '"').count();
+    if quotes >= 3 {
+        return Some((1, j - i + quotes, quotes));
+    }
+    // Interpolated regular string.
+    if chars[i] == '$' && chars.get(i + 1) == Some(&'"') {
+        return Some((2, 2, 0));
+    }
+    None
+}
+
+/// End (exclusive) of a same-line C# string body starting just past
+/// its opener at `start`, or None if it does not close on this line.
+/// `kind`/`quotes` come from `csharp_string_open`; kind 3 is a plain
+/// `"..."` string and kind 4 a `'...'` char literal (both appear
+/// inside interpolation holes).
+fn csharp_string_end(chars: &[char], start: usize, kind: u8, quotes: usize) -> Option<usize> {
+    let mut j = start;
+    match kind {
+        0 => {
+            // Verbatim: `""` is an escaped quote, backslashes literal.
+            while j < chars.len() {
+                if chars[j] == '"' {
+                    if chars.get(j + 1) == Some(&'"') {
+                        j += 2;
+                    } else {
+                        return Some(j + 1);
+                    }
+                } else {
+                    j += 1;
+                }
+            }
+            None
+        }
+        1 => {
+            // Raw: a run of at least `quotes` quotes closes.
+            while j < chars.len() {
+                if chars[j] == '"' {
+                    let run = chars[j..].iter().take_while(|c| **c == '"').count();
+                    if run >= quotes {
+                        return Some(j + run);
+                    }
+                    j += run;
+                } else {
+                    j += 1;
+                }
+            }
+            None
+        }
+        2 => csharp_interpolated_end(chars, start),
+        _ => {
+            let q = if kind == 4 { '\'' } else { '"' };
+            while j < chars.len() {
+                match chars[j] {
+                    '\\' => j += 2,
+                    c if c == q => return Some(j + 1),
+                    _ => j += 1,
+                }
+            }
+            None
+        }
+    }
+}
+
+/// End (exclusive) of a C# interpolated string whose text starts at
+/// `start` (just past `$"`), or None if it does not close on this
+/// line. Holes `{...}` are scanned as code: nested strings/chars and
+/// comments inside a hole must not end the string early — treating
+/// the first inner quote as the close used to truncate
+/// `$"{dict["a // b"]}"` at the `//`. `{{`/`}}` are literal braces.
+fn csharp_interpolated_end(chars: &[char], start: usize) -> Option<usize> {
+    let mut j = start;
+    while j < chars.len() {
+        match chars[j] {
+            '\\' => j += 2,
+            '"' => return Some(j + 1),
+            '{' if chars.get(j + 1) == Some(&'{') => j += 2,
+            '}' if chars.get(j + 1) == Some(&'}') => j += 2,
+            '{' => {
+                // Interpolation hole: scan code to its matching `}`.
+                let mut depth = 1usize;
+                j += 1;
+                while j < chars.len() && depth > 0 {
+                    if let Some((kind, open_len, quotes)) = csharp_string_open(chars, j) {
+                        j = csharp_string_end(chars, j + open_len, kind, quotes)?;
+                    } else if chars[j] == '"' {
+                        j = csharp_string_end(chars, j + 1, 3, 0)?;
+                    } else if chars[j] == '\'' {
+                        j = csharp_string_end(chars, j + 1, 4, 0)?;
+                    } else if chars[j] == '/' && chars.get(j + 1) == Some(&'*') {
+                        let mut k = j + 2;
+                        while k + 1 < chars.len() && !(chars[k] == '*' && chars[k + 1] == '/') {
+                            k += 1;
+                        }
+                        j = (k + 2).min(chars.len());
+                    } else if chars[j] == '/' && chars.get(j + 1) == Some(&'/') {
+                        return None;
+                    } else {
+                        match chars[j] {
+                            '{' => depth += 1,
+                            '}' => depth -= 1,
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                }
+                if depth > 0 {
+                    return None;
+                }
+            }
+            _ => j += 1,
+        }
+    }
+    None
+}
+
 /// Code-aware minification preserving semantics: strips comments
 /// (string-aware for //, /* */, trailing #, markup `<!-- -->` and OCaml `(* *)`;
 /// JS regex literals, Rust raw strings, PHP heredocs, CSS
@@ -558,6 +694,11 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     // quote in a verbatim string; backslashes are literal).
     let fsharp_lang = matches!(lang_lower.as_str(), "fsharp" | "fs" | "fsx" | "fsi");
     let paren_comment_lang = paren_lang || fsharp_lang;
+    // C# verbatim `@"..."` and raw `"""..."""` strings span lines
+    // verbatim like F#'s, interpolated `$"..."` holes can contain
+    // nested strings, and there are no regex literals (`/` is
+    // always division).
+    let csharp_lang = matches!(lang_lower.as_str(), "csharp" | "cs" | "c#");
     let mut in_html_comment = false;
     let mut in_cdata = false;
     let mut in_raw_text: Option<&'static str> = None;
@@ -573,6 +714,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     let mut in_quoted: Option<String> = None;
     let mut in_verbatim = false;
     let mut in_triple_fs = false;
+    let mut in_cs_raw: Option<usize> = None;
     let mut in_pragma = false;
     let mut out_lines: Vec<String> = Vec::new();
     let mut in_block_comment = false;
@@ -633,7 +775,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
         let started_in_lua_string = matches!(in_lua_long, Some((false, _)));
         let started_in_markup_raw = in_cdata || in_raw_text.is_some();
         let started_in_quoted = in_quoted.is_some();
-        let started_in_fs_string = in_verbatim || in_triple_fs;
+        let started_in_fs_string = in_verbatim || in_triple_fs || in_cs_raw.is_some();
         let line_start_in_tag = in_tag;
         let line_start_markup_quote = markup_quote;
         let bytes: Vec<char> = if started_in_template
@@ -729,6 +871,22 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                     s.extend(&bytes[i..i + 3]);
                     i += 3;
                     in_triple_fs = false;
+                } else {
+                    s.push(c);
+                    i += 1;
+                }
+                continue;
+            }
+            if let Some(quotes) = in_cs_raw {
+                // Raw string content verbatim until a run of at
+                // least `quotes` quotes; shorter runs are content.
+                if c == '"' {
+                    let run = bytes[i..].iter().take_while(|c| **c == '"').count();
+                    s.extend(&bytes[i..i + run]);
+                    i += run;
+                    if run >= quotes {
+                        in_cs_raw = None;
+                    }
                 } else {
                     s.push(c);
                     i += 1;
@@ -905,6 +1063,29 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                     s.push(c);
                     i += 1;
                     continue;
+                }
+            }
+            if csharp_lang {
+                if let Some((kind, open_len, quotes)) = csharp_string_open(&bytes, i) {
+                    if kind == 2 {
+                        // Interpolated: copy whole if it closes on
+                        // this line; otherwise fall through to the
+                        // plain quote handling below.
+                        if let Some(end) = csharp_string_end(&bytes, i + open_len, kind, quotes) {
+                            s.extend(&bytes[i..end]);
+                            i = end;
+                            continue;
+                        }
+                    } else {
+                        s.extend(&bytes[i..i + open_len]);
+                        i += open_len;
+                        if kind == 0 {
+                            in_verbatim = true;
+                        } else {
+                            in_cs_raw = Some(quotes);
+                        }
+                        continue;
+                    }
                 }
             }
             if paren_lang {
@@ -1091,6 +1272,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 && !php_lang
                 && !markup_lang
                 && !paren_comment_lang
+                && !csharp_lang
                 && regex_can_start(&s)
             {
                 // Regex literal: copy verbatim so a `//` or quote
@@ -1126,6 +1308,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 || in_quoted.is_some()
                 || in_verbatim
                 || in_triple_fs
+                || in_cs_raw.is_some()
             {
                 out_lines.push(s);
             } else {
@@ -1140,6 +1323,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             || in_quoted.is_some()
             || in_verbatim
             || in_triple_fs
+            || in_cs_raw.is_some()
         {
             s.clone()
         } else {
@@ -1277,6 +1461,20 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 i += 1;
                 continue;
             }
+            if csharp_lang {
+                // Verbatim / raw / interpolated string on this
+                // line: spaces inside are content. An unterminated
+                // verbatim/raw body runs to end of line (its state
+                // carries over in the main pass).
+                if let Some((kind, open_len, quotes)) = csharp_string_open(&chars, i) {
+                    let end = csharp_string_end(&chars, i + open_len, kind, quotes)
+                        .unwrap_or(chars.len());
+                    collapsed.extend(&chars[i..end]);
+                    last_space = false;
+                    i = end;
+                    continue;
+                }
+            }
             if fsharp_lang {
                 // Verbatim / triple-quoted string on this line:
                 // spaces inside are content, not formatting.
@@ -1365,6 +1563,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 && !php_lang
                 && !markup_lang
                 && !paren_comment_lang
+                && !csharp_lang
                 && regex_can_start(&collapsed)
             {
                 // Regex literal verbatim: its spaces are pattern.
@@ -1431,6 +1630,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             || in_quoted.is_some()
             || in_verbatim
             || in_triple_fs
+            || in_cs_raw.is_some()
         {
             out_lines.push(format!("{}{}", indent, collapsed));
         } else {
@@ -2845,6 +3045,21 @@ mod tests {
         assert_eq!(
             minify_code(fs, "fsharp"),
             "let inc x = x + 1\nlet s = \"(* not comment *)\"\nlet v = @\"path // keep  \"\"quoted\"\" (* keep *)\"\nlet m = @\"line one\n\n  spaced   out // keep\"\nlet t = \"\"\"raw (* keep *)\n\n  spaced   out\"\"\"\nlet id (x: 'T) : 'T = x\nlet mul = (*) 2 3\nlet c = 'x'\nlet y = a / b\n"
+        );
+    }
+
+    #[test]
+    fn minify_csharp_verbatim_raw_interpolated_strings() {
+        // C# verbatim/raw bodies were minified as code (blank lines
+        // dropped, space runs collapsed) and an interpolated hole
+        // containing a string truncated at its `//`. Real comments
+        // still go, `""` inside verbatim is an escaped quote, a
+        // shorter quote run inside a raw string is content, and
+        // division is not a regex literal.
+        let cs = "// header\nvar a = 1; // trailing\nvar v = @\"path // keep  \"\"quoted\"\"\" ;\nvar m = @\"line one\n\n  spaced   out // keep\" ;\nvar r = \"\"\"\n{ \"url\": \"http://x.test\" }\n\n  spaced   out \"\" keep\n\"\"\"; // tail\nvar i = $\"value {dict[\"a // b\"]} and {{literal}} {x:0.00}\"; // tail\nvar q = (a + b) / c / d;\nvar at = @class;\n";
+        assert_eq!(
+            minify_code(cs, "csharp"),
+            "var a = 1;\nvar v = @\"path // keep  \"\"quoted\"\"\" ;\nvar m = @\"line one\n\n  spaced   out // keep\" ;\nvar r = \"\"\"\n{ \"url\": \"http://x.test\" }\n\n  spaced   out \"\" keep\n\"\"\";\nvar i = $\"value {dict[\"a // b\"]} and {{literal}} {x:0.00}\";\nvar q = (a + b) / c / d;\nvar at = @class;\n"
         );
     }
 

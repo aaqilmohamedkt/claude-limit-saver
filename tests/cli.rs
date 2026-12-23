@@ -820,3 +820,21 @@ fn code_strips_fsharp_comments_keeps_verbatim_strings() {
         "let inc x = x + 1\nlet v = @\"a  b // keep\"\n"
     );
 }
+
+#[test]
+fn code_keeps_csharp_verbatim_and_interpolated_strings() {
+    // .cs infers csharp: comments go, verbatim/interpolated stay.
+    let path = std::env::temp_dir().join("clsaver-csharp-test.cs");
+    std::fs::write(
+        &path,
+        "// header\nvar a = 1; // trailing\nvar v = @\"a  b // keep\";\nvar i = $\"{dict[\"x // y\"]}\";\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "var a = 1;\nvar v = @\"a  b // keep\";\nvar i = $\"{dict[\"x // y\"]}\";\n"
+    );
+}
