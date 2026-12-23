@@ -292,3 +292,34 @@ fn invalid_or_missing_config_fails_loudly() {
     assert!(out.status.success());
     assert!(String::from_utf8_lossy(&out.stdout).contains("mode = \"aggressive\""));
 }
+
+#[test]
+fn watch_missing_file_fails_loudly_instead_of_hanging() {
+    let out = run(
+        &[
+            "watch",
+            "/nonexistent-clsaver-watch-test.txt",
+            "--max-runs",
+            "1",
+        ],
+        b"",
+    );
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("cannot read /nonexistent-clsaver-watch-test.txt"),
+        "{stderr}"
+    );
+    // Watching a real file still compresses it once and exits.
+    let path = std::env::temp_dir().join("clsaver-watch-test.txt");
+    std::fs::write(&path, "hello watch\n").unwrap();
+    let out = run(&["watch", path.to_str().unwrap(), "--max-runs", "1"], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "hello watch\n");
+}

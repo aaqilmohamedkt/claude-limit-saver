@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- `watch` on a missing/unreadable file now exits non-zero with the error on stderr instead of hanging forever with no output. A file deleted mid-watch still waits for it to return.
 - Invalid config values (`mode`/`model` typos, `max_tokens = 0`, bad `copy`) and a missing explicit `--config` file now exit non-zero with the error on stderr instead of being silently ignored and running with defaults.
 - Extra positional arguments (e.g. `compress a.txt b.txt`, which used to silently drop `b.txt`) and a file combined with `--clipboard` now exit non-zero with the error on stderr.
 - Unknown flags, missing flag values and non-numeric/zero `--max-tokens`/`--limit`/`--interval-ms`/`--max-runs` values now exit non-zero with the error on stderr instead of being silently ignored; `--flag=value` form is now honoured.

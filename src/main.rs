@@ -461,21 +461,33 @@ fn watch_command(args: &[String], cfg: &Config) {
     let mut runs = 0usize;
     loop {
         let modified = fs::metadata(&file).and_then(|m| m.modified()).ok();
-        if modified != last {
+        // A file that cannot be read at startup (missing, a directory,
+        // invalid UTF-8) used to hang forever: metadata and `last` were
+        // both None, so the read was never even attempted. Fail loudly
+        // like every other command; a file deleted mid-watch (runs > 0,
+        // e.g. an editor's atomic save) still just waits for it to return.
+        if modified != last || runs == 0 {
             last = modified;
-            if let Ok(text) = fs::read_to_string(&file) {
-                let out = compress_with_mode(&text, mode);
-                report_savings("watch", &text, &out);
-                if flag_value(args, "-o").is_some() || has_flag(args, "--copy") {
-                    write_output(args, cfg, &out);
-                } else {
-                    print!("{}", out);
-                    let _ = io::stdout().flush();
+            match fs::read_to_string(&file) {
+                Ok(text) => {
+                    let out = compress_with_mode(&text, mode);
+                    report_savings("watch", &text, &out);
+                    if flag_value(args, "-o").is_some() || has_flag(args, "--copy") {
+                        write_output(args, cfg, &out);
+                    } else {
+                        print!("{}", out);
+                        let _ = io::stdout().flush();
+                    }
+                    runs += 1;
+                    if max_runs.map(|m| runs >= m).unwrap_or(false) {
+                        return;
+                    }
                 }
-                runs += 1;
-                if max_runs.map(|m| runs >= m).unwrap_or(false) {
-                    return;
+                Err(e) if runs == 0 => {
+                    eprintln!("clsaver: cannot read {}: {}", file, e);
+                    exit(1);
                 }
+                Err(_) => {}
             }
         }
         std::thread::sleep(Duration::from_millis(interval));
