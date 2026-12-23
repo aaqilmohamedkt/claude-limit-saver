@@ -653,3 +653,18 @@ fn code_keeps_multiline_js_template_verbatim() {
         "const msg = `hello\n// not a comment\nworld`;\n"
     );
 }
+
+#[test]
+fn code_block_comment_does_not_glue_tokens() {
+    // Removing /* */ must not glue tokens: int/**/count used to
+    // become intcount, corrupting the code.
+    let out = run(
+        &["code", "--lang", "c"],
+        b"int/**/count = 1;\nreturn/*value*/count;\n",
+    );
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "int count = 1;\nreturn count;\n"
+    );
+}

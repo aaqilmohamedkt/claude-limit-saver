@@ -454,6 +454,14 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 break;
             }
             if c == '/' && next == Some('*') {
+                // A block comment is a token separator: removing it
+                // must not glue the surrounding tokens together
+                // (`int/**/count` -> `intcount`, `a-/*c*/-b` ->
+                // `a--b`). Leave one space; the collapse pass below
+                // tidies it up.
+                if !s.is_empty() && !s.ends_with(char::is_whitespace) {
+                    s.push(' ');
+                }
                 in_block_comment = true;
                 i += 2;
                 continue;
@@ -1843,6 +1851,19 @@ mod tests {
         // closing backtick.
         let go = "s := `a\n// raw\nb\\`\nt := 1 // gone\n";
         assert_eq!(minify_code(go, "go"), "s := `a\n// raw\nb\\`\nt := 1\n");
+    }
+
+    #[test]
+    fn minify_block_comment_does_not_glue_tokens() {
+        // A block comment separates tokens; deleting it outright
+        // glued them (`int/**/count` -> `intcount`, `a-/*c*/-b` ->
+        // `a--b`), corrupting the code.
+        let code =
+            "int/**/count = a-/*minus*/-b;\nreturn/*value*/count; /* tail */\n/*head*/int x;\n";
+        assert_eq!(
+            minify_code(code, "c"),
+            "int count = a- -b;\nreturn count;\nint x;\n"
+        );
     }
 
     #[test]
