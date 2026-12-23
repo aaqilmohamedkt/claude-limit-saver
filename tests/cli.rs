@@ -451,3 +451,38 @@ fn utf8_bom_is_stripped_from_input() {
     assert!(out.status.success());
     assert_eq!(String::from_utf8_lossy(&out.stdout), "hello world\n");
 }
+
+#[test]
+fn report_commands_honour_output_file() {
+    // estimate/analyze/benchmark used to ignore `-o`: the report
+    // printed to stdout, no file was written, exit code 0.
+    for (name, args, needle) in [
+        ("estimate", &["estimate"][..], "tokens ("),
+        (
+            "analyze",
+            &["analyze", "--json"][..],
+            "\"original_tokens\":",
+        ),
+        ("benchmark", &["benchmark"][..], "Time:"),
+    ] {
+        let path = std::env::temp_dir().join(format!("clsaver-{name}-out-test.txt"));
+        let _ = std::fs::remove_file(&path);
+        let mut full: Vec<&str> = args.to_vec();
+        full.push("-o");
+        full.push(path.to_str().unwrap());
+        let out = run(&full, b"hello world this is a test prompt\n");
+        assert!(
+            out.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stdout.is_empty(), "{name} printed to stdout despite -o");
+        let written = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("{name} did not write -o file: {e}"));
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            written.contains(needle),
+            "{name} file missing {needle}: {written}"
+        );
+    }
+}

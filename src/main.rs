@@ -622,9 +622,13 @@ fn main() {
         }
         "estimate" => {
             let text = read_input(&rest);
+            // Report commands used to ignore `-o`/`--copy` entirely:
+            // the report printed to stdout, no file was written, and
+            // the exit code was 0. Route through write_output like
+            // every other command.
             if has_flag(&rest, "--transcript") {
                 match estimate_transcript(&text) {
-                    Ok(report) => print!("{}", format_transcript_report(&report)),
+                    Ok(report) => write_output(&rest, &cfg, &format_transcript_report(&report)),
                     Err(e) => {
                         eprintln!("clsaver: invalid transcript: {}", e);
                         exit(1);
@@ -634,17 +638,18 @@ fn main() {
             }
             let model = model_of(&rest, &cfg);
             let tokens = estimate_tokens(&text);
-            println!("~{} tokens ({} characters)", tokens, text.chars().count());
+            let mut out = format!("~{} tokens ({} characters)\n", tokens, text.chars().count());
             if let Some(m) = model {
-                println!(
-                    "Model {}: {:.1}% of ~{} context, {:.1}% of planning budget {}",
+                out.push_str(&format!(
+                    "Model {}: {:.1}% of ~{} context, {:.1}% of planning budget {}\n",
                     m.name(),
                     tokens as f64 * 100.0 / m.context_tokens() as f64,
                     m.context_tokens(),
                     tokens as f64 * 100.0 / m.planning_budget() as f64,
                     m.planning_budget()
-                );
+                ));
             }
+            write_output(&rest, &cfg, &out);
         }
         "analyze" => {
             let text = read_input(&rest);
@@ -657,38 +662,39 @@ fn main() {
                     .iter()
                     .map(|w| format!("\"{}\"", json_escape(w)))
                     .collect();
-                println!(
-                    "{{\"original_tokens\":{},\"original_chars\":{},\"safe_tokens\":{},\"safe_saved_tokens\":{},\"safe_saved_percent\":{:.1},\"aggressive_tokens\":{},\"aggressive_saved_tokens\":{},\"aggressive_saved_percent\":{:.1},\"warnings\":[{}]}}",
+                write_output(
+                    &rest,
+                    &cfg,
+                    &format!(
+                        "{{\"original_tokens\":{},\"original_chars\":{},\"safe_tokens\":{},\"safe_saved_tokens\":{},\"safe_saved_percent\":{:.1},\"aggressive_tokens\":{},\"aggressive_saved_tokens\":{},\"aggressive_saved_percent\":{:.1},\"warnings\":[{}]}}\n",
+                        report.original_tokens,
+                        report.original_chars,
+                        report.compressed_tokens,
+                        report.saved_tokens,
+                        report.saved_percent,
+                        agg_tokens,
+                        report.original_tokens.saturating_sub(agg_tokens),
+                        pct_saved(report.original_tokens, agg_tokens),
+                        warnings.join(",")
+                    ),
+                );
+            } else {
+                let mut out = format!(
+                    "Original:   ~{} tokens ({} chars)\nSafe:       ~{} tokens (saved {:.1}%)\nAggressive: ~{} tokens (saved {:.1}%)\n",
                     report.original_tokens,
                     report.original_chars,
                     report.compressed_tokens,
-                    report.saved_tokens,
                     report.saved_percent,
-                    agg_tokens,
-                    report.original_tokens.saturating_sub(agg_tokens),
-                    pct_saved(report.original_tokens, agg_tokens),
-                    warnings.join(",")
-                );
-            } else {
-                println!(
-                    "Original:   ~{} tokens ({} chars)",
-                    report.original_tokens, report.original_chars
-                );
-                println!(
-                    "Safe:       ~{} tokens (saved {:.1}%)",
-                    report.compressed_tokens, report.saved_percent
-                );
-                println!(
-                    "Aggressive: ~{} tokens (saved {:.1}%)",
                     agg_tokens,
                     pct_saved(report.original_tokens, agg_tokens)
                 );
                 for w in &report.warnings {
-                    println!("Warning: {}", w);
+                    out.push_str(&format!("Warning: {}\n", w));
                 }
                 if report.warnings.is_empty() {
-                    println!("No warnings. This paste looks limit-friendly.");
+                    out.push_str("No warnings. This paste looks limit-friendly.\n");
                 }
+                write_output(&rest, &cfg, &out);
             }
         }
         "summarize" => {
@@ -728,11 +734,12 @@ fn main() {
                     .map(|(n, t)| benchmark_one(n, t))
                     .collect()
             };
-            print!("{}", format_benchmark(&rows));
-            println!(
-                "Time: {:.2}ms (local, zero deps)",
+            let out = format!(
+                "{}Time: {:.2}ms (local, zero deps)\n",
+                format_benchmark(&rows),
                 start.elapsed().as_secs_f64() * 1000.0
             );
+            write_output(&rest, &cfg, &out);
         }
         "watch" => watch_command(&rest, &cfg),
         "config" => {
