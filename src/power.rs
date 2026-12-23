@@ -209,10 +209,131 @@ pub fn compress_with_mode(text: &str, mode: Mode) -> String {
     out
 }
 
+/// True when a `/` after `prev` (output so far on this line) can start
+/// a JS/TS regex literal rather than division: after an operator,
+/// opener or keyword, but not after an identifier, number, string or
+/// closing bracket. Languages without regex literals never write a
+/// bare `/` in a regex position, so this is safe for them too.
+fn regex_can_start(prev: &str) -> bool {
+    let prev = prev.trim_end();
+    let Some(last) = prev.chars().last() else {
+        return true;
+    };
+    if last.is_ascii_alphanumeric() || last == '_' || last == '$' {
+        let word: String = prev
+            .chars()
+            .rev()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$')
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        return matches!(
+            word.as_str(),
+            "return"
+                | "typeof"
+                | "case"
+                | "delete"
+                | "void"
+                | "in"
+                | "instanceof"
+                | "new"
+                | "yield"
+                | "await"
+                | "else"
+                | "do"
+        );
+    }
+    !matches!(last, ')' | ']' | '}' | '"' | '\'' | '`')
+}
+
+/// End index (exclusive, including flags) of the regex literal
+/// starting at `start` in `chars`, or the line end if unterminated.
+fn regex_end(chars: &[char], start: usize) -> usize {
+    let mut i = start + 1;
+    let mut in_class = false;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => i += 1,
+            '[' => {
+                in_class = true;
+                // A `]` right after `[` or `[^` is a literal member.
+                if chars.get(i + 1) == Some(&'^') {
+                    i += 1;
+                }
+                if chars.get(i + 1) == Some(&']') {
+                    i += 1;
+                }
+            }
+            ']' => in_class = false,
+            '/' if !in_class => {
+                i += 1;
+                while i < chars.len() && chars[i].is_ascii_alphabetic() {
+                    i += 1;
+                }
+                return i;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    chars.len()
+}
+
+/// Strip a trailing `#` comment from a hash-language line, keeping
+/// `#` inside quotes and `#` glued to a word (URL fragments, shell
+/// `${var#pat}`). `triple` carries Python/Julia `"""`/`'''` state
+/// across lines so docstring contents are never touched. Anything
+/// ambiguous (unterminated quote) keeps the rest of the line.
+fn strip_hash_comment(line: &str, triple: &mut Option<char>) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut quote: Option<char> = None;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if let Some(q) = *triple {
+            if c == q && chars.get(i + 1) == Some(&q) && chars.get(i + 2) == Some(&q) {
+                *triple = None;
+                i += 3;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(q) = quote {
+            if c == '\\' {
+                i += 2;
+                continue;
+            }
+            if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if (c == '"' || c == '\'') && chars.get(i + 1) == Some(&c) && chars.get(i + 2) == Some(&c) {
+            *triple = Some(c);
+            i += 3;
+            continue;
+        }
+        if c == '"' || c == '\'' {
+            quote = Some(c);
+            i += 1;
+            continue;
+        }
+        if c == '#' && (i == 0 || chars[i - 1].is_whitespace()) {
+            return chars[..i].iter().collect::<String>().trim_end().to_string();
+        }
+        i += 1;
+    }
+    line.to_string()
+}
+
 /// Code-aware minification preserving semantics: strips comments
-/// (string-aware for // and /* */), blank lines and trailing space,
-/// collapses runs of spaces outside strings. Indentation is kept
-/// (Python-safe). Never joins lines, never renames anything.
+/// (string-aware for //, /* */ and trailing #; JS regex literals
+/// kept verbatim), blank lines and trailing space, collapses runs
+/// of spaces outside strings. Indentation is kept (Python-safe).
+/// Never joins lines, never renames anything.
 pub fn minify_code(code: &str, lang: &str) -> String {
     let hash_lang = matches!(
         lang.to_ascii_lowercase().as_str(),
@@ -236,18 +357,38 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             | "make"
             | "dockerfile"
     );
+    let triple_lang = matches!(
+        lang.to_ascii_lowercase().as_str(),
+        "python" | "py" | "julia"
+    );
     let mut out_lines: Vec<String> = Vec::new();
     let mut in_block_comment = false;
+    let mut in_triple_quote: Option<char> = None;
     for raw in code.lines() {
         let line = raw.trim_end();
         if hash_lang {
-            if line.trim_start().starts_with('#') && !line.trim_start().starts_with("#!") {
+            if in_triple_quote.is_none()
+                && line.trim_start().starts_with('#')
+                && !line.trim_start().starts_with("#!")
+            {
                 continue;
             }
-            if line.trim().is_empty() {
+            if line.trim().is_empty() && in_triple_quote.is_none() {
                 continue;
             }
-            out_lines.push(line.to_string());
+            if !triple_lang {
+                in_triple_quote = None;
+            }
+            let was_in_triple = in_triple_quote.is_some();
+            let stripped = if line.trim_start().starts_with("#!") && in_triple_quote.is_none() {
+                line.to_string()
+            } else {
+                strip_hash_comment(line, &mut in_triple_quote)
+            };
+            if stripped.trim().is_empty() && !was_in_triple {
+                continue;
+            }
+            out_lines.push(stripped);
             continue;
         }
         // String-aware comment strip for C-like languages.
@@ -297,6 +438,14 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 i += 2;
                 continue;
             }
+            if c == '/' && regex_can_start(&s) {
+                // Regex literal: copy verbatim so a `//` or quote
+                // inside it is not mistaken for comment/string.
+                let end = regex_end(&bytes, i);
+                s.extend(&bytes[i..end]);
+                i = end;
+                continue;
+            }
             s.push(c);
             i += 1;
         }
@@ -310,18 +459,30 @@ pub fn minify_code(code: &str, lang: &str) -> String {
         let mut collapsed = String::new();
         let mut q: Option<char> = None;
         let mut last_space = false;
-        let mut chars = rest.chars().peekable();
-        while let Some(c) = chars.next() {
+        let chars: Vec<char> = rest.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            let c = chars[i];
             if let Some(qq) = q {
                 collapsed.push(c);
                 if c == '\\' {
-                    if let Some(n) = chars.next() {
-                        collapsed.push(n);
+                    if let Some(n) = chars.get(i + 1) {
+                        collapsed.push(*n);
+                        i += 1;
                     }
                 } else if c == qq {
                     q = None;
                 }
                 last_space = false;
+                i += 1;
+                continue;
+            }
+            if c == '/' && regex_can_start(&collapsed) {
+                // Regex literal verbatim: its spaces are pattern.
+                let end = regex_end(&chars, i);
+                collapsed.extend(&chars[i..end]);
+                last_space = false;
+                i = end;
                 continue;
             }
             if c == '"' || c == '\'' || c == '`' {
@@ -337,6 +498,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 collapsed.push(c);
                 last_space = false;
             }
+            i += 1;
         }
         out_lines.push(format!("{}{}", indent, collapsed.trim_end()));
     }
@@ -1592,6 +1754,36 @@ mod tests {
     fn minify_python_keeps_indent() {
         let out = minify_code("# comment\ndef f():\n    return 1\n", "python");
         assert_eq!(out, "def f():\n    return 1\n");
+    }
+
+    #[test]
+    fn minify_hash_strips_trailing_comments_keeps_strings() {
+        // Trailing `#` comments used to survive in hash languages;
+        // `#` inside strings/docstrings and glued to a word must not.
+        let code = "#!/usr/bin/env python3\nx = 1  # set x\ny = \"a # not comment\"  # real\ns = '''doc # here\n\n# still doc'''\nprint(x)  # done\n";
+        let out = minify_code(code, "python");
+        assert_eq!(
+            out,
+            "#!/usr/bin/env python3\nx = 1\ny = \"a # not comment\"\ns = '''doc # here\n\n# still doc'''\nprint(x)\n"
+        );
+        let yaml = "url: http://x.test/#frag  # link\nname: \"a # b\" # note\n";
+        assert_eq!(
+            minify_code(yaml, "yaml"),
+            "url: http://x.test/#frag\nname: \"a # b\"\n"
+        );
+    }
+
+    #[test]
+    fn minify_js_regex_literals_are_not_comments() {
+        // A `//` inside a regex used to truncate the line, corrupting
+        // the code; division and real comments must still work, and
+        // spaces inside a pattern are significant.
+        let code = "const re = /https?:\\/\\//; // url\nconst sp = /a  b[/\"]/g;\nlet q = total / count; // divide\nif (/^a+$/.test(s)) { go(); } /* ok */\nreturn /x\\/y/.test(s);\n";
+        let out = minify_code(code, "javascript");
+        assert_eq!(
+            out,
+            "const re = /https?:\\/\\//;\nconst sp = /a  b[/\"]/g;\nlet q = total / count;\nif (/^a+$/.test(s)) { go(); }\nreturn /x\\/y/.test(s);\n"
+        );
     }
 
     #[test]

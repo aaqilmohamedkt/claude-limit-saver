@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- `clsaver code` now strips trailing `#` comments in Python/shell/YAML/TOML/etc. (string- and docstring-aware; `#` inside quotes or glued to a word like a URL fragment is kept) — previously only full-line `#` comments were removed, so a typical commented Python file saved almost nothing. JavaScript/TypeScript regex literals are now kept verbatim: a `//` inside a regex (e.g. `/https?:\/\//`) was mistaken for a comment and truncated the line, corrupting the code; division and real comments still work.
 - `clsaver code` now infers the language from the file extension/name (`script.py`, `Dockerfile`, `Makefile`, …) or a shebang when `--lang` is omitted; previously `clsaver code script.py` treated Python as C-like, kept every `#` comment, and reported 0 saved. Explicit `--lang` still wins.
 - Flags that belong to another command (e.g. `estimate --json`, `compress --max-tokens 1`, `benchmark --clipboard`, `config init -o file`) now exit non-zero with the error on stderr instead of being silently ignored with exit 0. `watch` also now honours config `copy = true`.
 - `budget show|record|reset` and `config show` now honour `-o file`/`--copy`; previously they ignored both, printed to stdout, wrote no file, and exited 0.

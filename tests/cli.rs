@@ -616,3 +616,25 @@ fn code_infers_language_from_extension_and_shebang() {
         "#!/usr/bin/env python3\nx = 1\n"
     );
 }
+
+#[test]
+fn code_strips_trailing_hash_and_keeps_js_regex() {
+    let out = run(
+        &["code", "--lang", "python"],
+        b"x = 1  # comment\ny = \"a # b\"  # note\n",
+    );
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "x = 1\ny = \"a # b\"\n"
+    );
+    let out = run(
+        &["code", "--lang", "javascript"],
+        b"const re = /https?:\\/\\//; // url\n",
+    );
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "const re = /https?:\\/\\//;\n"
+    );
+}
