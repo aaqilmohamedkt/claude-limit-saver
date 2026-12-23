@@ -876,7 +876,13 @@ fn csharp_string_open(chars: &[char], i: usize) -> Option<(u8, usize, usize)> {
 /// `kind`/`quotes` come from `csharp_string_open`; kind 3 is a plain
 /// `"..."` string and kind 4 a `'...'` char literal (both appear
 /// inside interpolation holes).
-fn csharp_string_end(chars: &[char], start: usize, kind: u8, quotes: usize) -> Option<usize> {
+fn csharp_string_end(
+    chars: &[char],
+    start: usize,
+    kind: u8,
+    quotes: usize,
+    fsharp: bool,
+) -> Option<usize> {
     let mut j = start;
     match kind {
         0 => {
@@ -909,8 +915,8 @@ fn csharp_string_end(chars: &[char], start: usize, kind: u8, quotes: usize) -> O
             }
             None
         }
-        2 => csharp_interpolated_end(chars, start, false),
-        5 => csharp_interpolated_end(chars, start, true),
+        2 => csharp_interpolated_end(chars, start, false, fsharp),
+        5 => csharp_interpolated_end(chars, start, true, fsharp),
         _ => {
             let q = if kind == 4 { '\'' } else { '"' };
             while j < chars.len() {
@@ -933,8 +939,16 @@ fn csharp_string_end(chars: &[char], start: usize, kind: u8, quotes: usize) -> O
 /// truncate `$"{dict["a // b"]}"` at the `//`. `{{`/`}}` are
 /// literal braces. With `verbatim` (`$@"..."`/`@$"...`) the text
 /// follows verbatim rules instead: `""` is an escaped quote and
-/// backslashes are literal.
-fn csharp_interpolated_end(chars: &[char], start: usize, verbatim: bool) -> Option<usize> {
+/// backslashes are literal. In F# a hole may also contain nested
+/// `(* ... *)` comments: a quote or `}` inside one is comment
+/// text, not a string close or the end of the hole — scanning it
+/// as code desynced the hole and kept the trailing `//` comment.
+fn csharp_interpolated_end(
+    chars: &[char],
+    start: usize,
+    verbatim: bool,
+    fsharp: bool,
+) -> Option<usize> {
     let mut j = start;
     while j < chars.len() {
         match chars[j] {
@@ -949,11 +963,35 @@ fn csharp_interpolated_end(chars: &[char], start: usize, verbatim: bool) -> Opti
                 j += 1;
                 while j < chars.len() && depth > 0 {
                     if let Some((kind, open_len, quotes)) = csharp_string_open(chars, j) {
-                        j = csharp_string_end(chars, j + open_len, kind, quotes)?;
+                        j = csharp_string_end(chars, j + open_len, kind, quotes, fsharp)?;
                     } else if chars[j] == '"' {
-                        j = csharp_string_end(chars, j + 1, 3, 0)?;
+                        j = csharp_string_end(chars, j + 1, 3, 0, fsharp)?;
                     } else if chars[j] == '\'' {
-                        j = csharp_string_end(chars, j + 1, 4, 0)?;
+                        j = csharp_string_end(chars, j + 1, 4, 0, fsharp)?;
+                    } else if fsharp
+                        && chars[j] == '('
+                        && chars.get(j + 1) == Some(&'*')
+                        && chars.get(j + 2) != Some(&')')
+                    {
+                        // Nested F# `(* ... *)` comment inside the
+                        // hole: skip whole so a quote/`}` inside
+                        // cannot desync the hole scan.
+                        let mut comment_depth = 1usize;
+                        j += 2;
+                        while j < chars.len() && comment_depth > 0 {
+                            if chars[j] == '(' && chars.get(j + 1) == Some(&'*') {
+                                comment_depth += 1;
+                                j += 2;
+                            } else if chars[j] == '*' && chars.get(j + 1) == Some(&')') {
+                                comment_depth -= 1;
+                                j += 2;
+                            } else {
+                                j += 1;
+                            }
+                        }
+                        if comment_depth > 0 {
+                            return None;
+                        }
                     } else if chars[j] == '/' && chars.get(j + 1) == Some(&'*') {
                         let mut k = j + 2;
                         while k + 1 < chars.len() && !(chars[k] == '*' && chars[k + 1] == '/') {
@@ -1550,7 +1588,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                     // string is not cut at a `//` inside the hole;
                     // a multi-line body uses the state branch.
                     if verbatim_open && open_len == 3 {
-                        if let Some(end) = csharp_string_end(&bytes, i + open_len, 5, 0) {
+                        if let Some(end) = csharp_string_end(&bytes, i + open_len, 5, 0, true) {
                             s.extend(&bytes[i..end]);
                             i = end;
                             continue;
@@ -1570,7 +1608,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                     // on this line (holes scanned as code);
                     // otherwise fall through to plain quote
                     // handling below.
-                    if let Some(end) = csharp_string_end(&bytes, i + 2, 2, 0) {
+                    if let Some(end) = csharp_string_end(&bytes, i + 2, 2, 0, true) {
                         s.extend(&bytes[i..end]);
                         i = end;
                         continue;
@@ -1704,7 +1742,9 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                         // the verbatim state branch; a plain
                         // interpolated string falls through to the
                         // plain quote handling below.
-                        if let Some(end) = csharp_string_end(&bytes, i + open_len, kind, quotes) {
+                        if let Some(end) =
+                            csharp_string_end(&bytes, i + open_len, kind, quotes, false)
+                        {
                             s.extend(&bytes[i..end]);
                             i = end;
                             continue;
@@ -2268,7 +2308,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 // verbatim/raw body runs to end of line (its state
                 // carries over in the main pass).
                 if let Some((kind, open_len, quotes)) = csharp_string_open(&chars, i) {
-                    let end = csharp_string_end(&chars, i + open_len, kind, quotes)
+                    let end = csharp_string_end(&chars, i + open_len, kind, quotes, false)
                         .unwrap_or(chars.len());
                     collapsed.extend(&chars[i..end]);
                     last_space = false;
@@ -2304,7 +2344,8 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                         // Interpolated verbatim: holes are code, a
                         // nested string inside one must not end
                         // the body (and its spaces) early.
-                        end = csharp_string_end(&chars, i + open_len, 5, 0).unwrap_or(chars.len());
+                        end = csharp_string_end(&chars, i + open_len, 5, 0, true)
+                            .unwrap_or(chars.len());
                     } else if verbatim_open {
                         while end < chars.len() {
                             if chars[end] == '"' {
@@ -2336,7 +2377,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 if c == '$' && chars.get(i + 1) == Some(&'"') && chars.get(i + 2) != Some(&'"') {
                     // Interpolated $"...": spaces inside are
                     // content, holes scanned as code.
-                    if let Some(end) = csharp_string_end(&chars, i + 2, 2, 0) {
+                    if let Some(end) = csharp_string_end(&chars, i + 2, 2, 0, true) {
                         collapsed.extend(&chars[i..end]);
                         last_space = false;
                         i = end;
@@ -4036,6 +4077,21 @@ mod tests {
         assert_eq!(
             minify_code(fs, "fsharp"),
             "let s = $@\"url {dict[\"a // b\"]} end\"\nlet t = $\"x {foo(\"y // z\")}  spaced   inside\"\nlet w = 1\n"
+        );
+    }
+
+    #[test]
+    fn minify_fsharp_hole_paren_comments_keep_string() {
+        // A quote or `}` inside a nested `(* ... *)` comment in an
+        // F# interpolation hole desynced the hole scan: the quote
+        // opened a phantom string that swallowed the rest of the
+        // line, so the trailing `//` comment survived. Holes now
+        // skip paren comments whole (nested included), in both
+        // $"..." and $@"..." forms; C# holes are unaffected.
+        let fs = "// header\nlet a = $\"url {x (* } \" *) + y} end\" // real\nlet b = $\"url {x (* outer (* inner \" *) still } *) + y} end\" // real\nlet c = $@\"path {x (* \"q\" *) + y}  spaced   inside\" // real\nlet d = $\"url {f \"*) // x\"} end\" // real\nlet w = 1 // tail\n";
+        assert_eq!(
+            minify_code(fs, "fsharp"),
+            "let a = $\"url {x (* } \" *) + y} end\"\nlet b = $\"url {x (* outer (* inner \" *) still } *) + y} end\"\nlet c = $@\"path {x (* \"q\" *) + y}  spaced   inside\"\nlet d = $\"url {f \"*) // x\"} end\"\nlet w = 1\n"
         );
     }
 

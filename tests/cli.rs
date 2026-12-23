@@ -993,3 +993,23 @@ fn code_keeps_interpolated_verbatim_holes_verbatim() {
         "var s = $@\"url {dict[\"a // b\"]} end\";\nvar w = 1;\n"
     );
 }
+
+#[test]
+fn code_keeps_fsharp_hole_paren_comments_verbatim() {
+    // .fs infers fsharp: a quote inside a (* ... *) comment in an
+    // interpolation hole must not desync the hole scan, so the
+    // trailing // comment is still stripped.
+    let path = std::env::temp_dir().join("clsaver-fsharp-hole-paren-test.fs");
+    std::fs::write(
+        &path,
+        "let a = $\"url {x (* } \" *) + y} end\" // real\nlet w = 1\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "let a = $\"url {x (* } \" *) + y} end\"\nlet w = 1\n"
+    );
+}
