@@ -711,6 +711,16 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     );
     let dart_lang = lang_lower == "dart";
     let text_block_escapes = matches!(lang_lower.as_str(), "java" | "swift" | "dart");
+    // Rust, Swift, Kotlin and Scala block comments nest:
+    // `/* outer /* inner */ still comment */` is one comment.
+    // Ending at the first `*/` leaks the rest of the comment
+    // (and a stray `*/`) into the output as code. Java, Dart
+    // and C-like languages do not nest, so they keep the
+    // first-`*/`-closes behaviour.
+    let nested_block_lang = matches!(
+        lang_lower.as_str(),
+        "rust" | "rs" | "swift" | "kotlin" | "kt" | "kts" | "scala"
+    );
     let mut in_html_comment = false;
     let mut in_cdata = false;
     let mut in_raw_text: Option<&'static str> = None;
@@ -730,7 +740,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     let mut in_text_block: Option<(char, bool)> = None;
     let mut in_pragma = false;
     let mut out_lines: Vec<String> = Vec::new();
-    let mut in_block_comment = false;
+    let mut block_depth = 0usize;
     let mut in_triple_quote: Option<char> = None;
     let mut in_template = false;
     let mut in_raw: Option<usize> = None;
@@ -815,9 +825,12 @@ pub fn minify_code(code: &str, lang: &str) -> String {
         while i < bytes.len() {
             let c = bytes[i];
             let next = bytes.get(i + 1).copied();
-            if in_block_comment {
-                if c == '*' && next == Some('/') {
-                    in_block_comment = false;
+            if block_depth > 0 {
+                if nested_block_lang && c == '/' && next == Some('*') {
+                    block_depth += 1;
+                    i += 2;
+                } else if c == '*' && next == Some('/') {
+                    block_depth -= 1;
                     i += 2;
                 } else {
                     i += 1;
@@ -1325,7 +1338,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 if !s.is_empty() && !s.ends_with(char::is_whitespace) {
                     s.push(' ');
                 }
-                in_block_comment = true;
+                block_depth = 1;
                 i += 2;
                 continue;
             }
@@ -3195,6 +3208,23 @@ mod tests {
             minify_code(dart, "dart"),
             "var s = r'''a  b // keep\n\n  c''';\nvar t = '''d  e''';\n"
         );
+    }
+
+    #[test]
+    fn minify_nested_block_comments() {
+        // Rust/Swift/Kotlin/Scala block comments nest; ending at
+        // the first `*/` leaked `still comment */` into the
+        // output as code. Java does not nest: there the first
+        // `*/` really does close the comment.
+        let swift = "let x = 1 /* outer /* inner */ still comment */ + 2 // tail\n/* multi\n/* nested */\nstill comment\n*/\nlet y = \"/* keep */\"\nlet z = a/*tight*/b\n";
+        assert_eq!(
+            minify_code(swift, "swift"),
+            "let x = 1 + 2\nlet y = \"/* keep */\"\nlet z = a b\n"
+        );
+        let rust = "let x = 1; /* outer /* inner */ still */ let y = 2;\n";
+        assert_eq!(minify_code(rust, "rust"), "let x = 1; let y = 2;\n");
+        let java = "int x = 1; /* outer /* inner */ int y = 2;\n";
+        assert_eq!(minify_code(java, "java"), "int x = 1; int y = 2;\n");
     }
 
     #[test]

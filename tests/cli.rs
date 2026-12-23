@@ -856,3 +856,22 @@ fn code_keeps_java_text_blocks_verbatim() {
         "String s = \"\"\"\n  a  b // keep\n\n  c\"\"\";\n"
     );
 }
+
+#[test]
+fn code_strips_nested_swift_block_comments() {
+    // .swift infers swift: nested /* */ is one comment, so
+    // nothing after the inner */ leaks into the output.
+    let path = std::env::temp_dir().join("clsaver-swift-test.swift");
+    std::fs::write(
+        &path,
+        "let x = 1 /* outer /* inner */ still comment */ + 2 // tail\nlet y = \"/* keep */\"\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "let x = 1 + 2\nlet y = \"/* keep */\"\n"
+    );
+}
