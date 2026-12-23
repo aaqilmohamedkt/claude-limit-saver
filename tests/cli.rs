@@ -367,3 +367,24 @@ fn broken_pipe_does_not_panic() {
     assert!(!stderr.contains("panicked"), "{stderr}");
     assert!(!stderr.contains("Broken pipe"), "{stderr}");
 }
+
+#[test]
+fn help_and_version_after_subcommand_do_not_read_stdin() {
+    // `clsaver compress --help` used to ignore the flag and block on stdin.
+    for args in [
+        &["compress", "--help"][..],
+        &["compress", "-h"][..],
+        &["estimate", "--help"][..],
+    ] {
+        let out = run(args, b"");
+        assert!(out.status.success(), "args={args:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("USAGE:"), "args={args:?} {stdout}");
+    }
+    for args in [&["compress", "--version"][..], &["chunk", "-V"][..]] {
+        let out = run(args, b"");
+        assert!(out.status.success(), "args={args:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.starts_with("clsaver "), "args={args:?} {stdout}");
+    }
+}

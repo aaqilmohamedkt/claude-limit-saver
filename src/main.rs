@@ -509,6 +509,17 @@ fn main() {
     let command = args.first().map(|s| s.as_str()).unwrap_or("help");
     let rest: Vec<String> = args.iter().skip(1).cloned().collect();
     validate_args(&rest);
+    // `--help`/`--version` after a subcommand (e.g. `clsaver compress
+    // --help`) used to be accepted but ignored, so the command ran and
+    // blocked reading stdin instead of printing help/version.
+    if has_flag(&rest, "--help") || has_flag(&rest, "-h") {
+        print_help();
+        return;
+    }
+    if has_flag(&rest, "--version") || has_flag(&rest, "-V") {
+        println!("clsaver {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     validate_positionals(command, &rest);
     let cfg = load_config(command, &rest);
     let mode = mode_of(&rest, &cfg);
