@@ -668,3 +668,18 @@ fn code_block_comment_does_not_glue_tokens() {
         "int count = 1;\nreturn count;\n"
     );
 }
+
+#[test]
+fn code_keeps_rust_raw_strings_verbatim() {
+    // A `//` inside a Rust raw string is string content, not a
+    // comment; it used to truncate the line, corrupting the code.
+    let out = run(
+        &["code", "--lang", "rust"],
+        b"let s = r#\"say \"hi // not a comment\"#; // real\nfn f<'a>(x: &'a str) -> &'a str { x } // gone\n",
+    );
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "let s = r#\"say \"hi // not a comment\"#;\nfn f<'a>(x: &'a str) -> &'a str { x }\n"
+    );
+}

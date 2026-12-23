@@ -329,11 +329,61 @@ fn strip_hash_comment(line: &str, triple: &mut Option<char>) -> String {
     line.to_string()
 }
 
+/// If a Rust raw string (`r"…"`, `r#"…"#`, `br##"…"##`, `cr#"…"#`)
+/// opens at `i`, return (hash count, index just past the opening
+/// quote). `prev` is the last output char: a prefix glued to an
+/// identifier (`or#"…"#`) is not a raw string. Raw identifiers
+/// (`r#fn`) have no quote after the hashes, so they never match.
+fn rust_raw_open(chars: &[char], i: usize, prev: Option<char>) -> Option<(usize, usize)> {
+    if prev.is_some_and(|p| p.is_alphanumeric() || p == '_') {
+        return None;
+    }
+    let mut j = match chars[i] {
+        'r' => i + 1,
+        'b' | 'c' if chars.get(i + 1) == Some(&'r') => i + 2,
+        _ => return None,
+    };
+    let hashes_start = j;
+    while chars.get(j) == Some(&'#') {
+        j += 1;
+    }
+    if chars.get(j) == Some(&'"') {
+        Some((j - hashes_start, j + 1))
+    } else {
+        None
+    }
+}
+
+/// Does a Rust raw string with `hashes` hashes close at `i`
+/// (a quote followed by exactly that many `#`)?
+fn rust_raw_closes(chars: &[char], i: usize, hashes: usize) -> bool {
+    chars[i] == '"' && (0..hashes).all(|k| chars.get(i + 1 + k) == Some(&'#'))
+}
+
+/// Is the `'` at `i` a Rust lifetime/label (`'a`, `'static`,
+/// `'outer:`) rather than a char literal (`'a'`, `'\n'`)? A
+/// lifetime is an identifier not followed by a closing quote;
+/// treating it as a quote start used to swallow the rest of the
+/// line (comments after `&'a str` were kept).
+fn rust_lifetime(chars: &[char], i: usize) -> bool {
+    let mut j = i + 1;
+    if !chars.get(j).is_some_and(|c| c.is_alphabetic() || *c == '_') {
+        return false;
+    }
+    while chars
+        .get(j)
+        .is_some_and(|c| c.is_alphanumeric() || *c == '_')
+    {
+        j += 1;
+    }
+    chars.get(j) != Some(&'\'')
+}
+
 /// Code-aware minification preserving semantics: strips comments
 /// (string-aware for //, /* */ and trailing #; JS regex literals
-/// kept verbatim), blank lines and trailing space, collapses runs
-/// of spaces outside strings. Indentation is kept (Python-safe).
-/// Never joins lines, never renames anything.
+/// and Rust raw strings kept verbatim), blank lines and trailing
+/// space, collapses runs of spaces outside strings. Indentation
+/// is kept (Python-safe). Never joins lines, never renames anything.
 pub fn minify_code(code: &str, lang: &str) -> String {
     let hash_lang = matches!(
         lang.to_ascii_lowercase().as_str(),
@@ -370,10 +420,14 @@ pub fn minify_code(code: &str, lang: &str) -> String {
         "javascript" | "typescript" | "js" | "ts" | "jsx" | "tsx" | "mjs" | "cjs" | "go" | "golang"
     );
     let go_raw = matches!(lang_lower.as_str(), "go" | "golang");
+    // Rust raw strings span lines and may contain quotes, `//`,
+    // blank lines and space runs: all content, never comments.
+    let rust_lang = matches!(lang_lower.as_str(), "rust" | "rs");
     let mut out_lines: Vec<String> = Vec::new();
     let mut in_block_comment = false;
     let mut in_triple_quote: Option<char> = None;
     let mut in_template = false;
+    let mut in_raw: Option<usize> = None;
     for raw in code.lines() {
         let line = raw.trim_end();
         if hash_lang {
@@ -406,7 +460,8 @@ pub fn minify_code(code: &str, lang: &str) -> String {
         // until the closing backtick: keep it verbatim (trailing
         // space included), so use the raw line, not the trimmed one.
         let started_in_template = in_template;
-        let bytes: Vec<char> = if started_in_template {
+        let started_in_raw = in_raw.is_some();
+        let bytes: Vec<char> = if started_in_template || started_in_raw {
             raw.chars().collect()
         } else {
             line.chars().collect()
@@ -426,6 +481,19 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 }
                 continue;
             }
+            if let Some(hashes) = in_raw {
+                // Inside a Rust raw string everything is content
+                // until the closing quote + matching hashes.
+                if rust_raw_closes(&bytes, i, hashes) {
+                    s.extend(&bytes[i..i + 1 + hashes]);
+                    i += 1 + hashes;
+                    in_raw = None;
+                } else {
+                    s.push(c);
+                    i += 1;
+                }
+                continue;
+            }
             if let Some(q) = quote {
                 s.push(c);
                 // Go raw strings have no escapes: a backslash before
@@ -441,6 +509,22 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 }
                 i += 1;
                 continue;
+            }
+            if rust_lang {
+                if let Some((hashes, content_start)) = rust_raw_open(&bytes, i, s.chars().last()) {
+                    // Copy the opener, then let the in_raw branch
+                    // above copy content verbatim (possibly across
+                    // lines) until the matching close.
+                    s.extend(&bytes[i..content_start]);
+                    i = content_start;
+                    in_raw = Some(hashes);
+                    continue;
+                }
+                if c == '\'' && rust_lifetime(&bytes, i) {
+                    s.push(c);
+                    i += 1;
+                    continue;
+                }
             }
             if c == '"' || c == '\'' || c == '`' {
                 // Apostrophes in prose-like code are rare; treat ' as quote
@@ -478,18 +562,18 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             i += 1;
         }
         in_template = template_lang && quote == Some('`');
-        if started_in_template {
+        if started_in_template || started_in_raw {
             // String content: no blank-line dropping, no space
             // collapsing. Trailing space is content while the
-            // template is still open at end of line.
-            if in_template {
+            // string is still open at end of line.
+            if in_template || in_raw.is_some() {
                 out_lines.push(s);
             } else {
                 out_lines.push(s.trim_end().to_string());
             }
             continue;
         }
-        let trimmed_end = if in_template {
+        let trimmed_end = if in_template || in_raw.is_some() {
             s.clone()
         } else {
             s.trim_end().to_string()
@@ -502,11 +586,25 @@ pub fn minify_code(code: &str, lang: &str) -> String {
         let (indent, rest) = trimmed_end.split_at(indent_len);
         let mut collapsed = String::new();
         let mut q: Option<char> = None;
+        let mut raw_hashes: Option<usize> = None;
         let mut last_space = false;
         let chars: Vec<char> = rest.chars().collect();
         let mut i = 0;
         while i < chars.len() {
             let c = chars[i];
+            if let Some(hashes) = raw_hashes {
+                // Raw-string content verbatim: its spaces are data.
+                if rust_raw_closes(&chars, i, hashes) {
+                    collapsed.extend(&chars[i..i + 1 + hashes]);
+                    i += 1 + hashes;
+                    raw_hashes = None;
+                } else {
+                    collapsed.push(c);
+                    i += 1;
+                }
+                last_space = false;
+                continue;
+            }
             if let Some(qq) = q {
                 collapsed.push(c);
                 if c == '\\' {
@@ -529,6 +627,23 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 i = end;
                 continue;
             }
+            if rust_lang {
+                if let Some((hashes, content_start)) =
+                    rust_raw_open(&chars, i, collapsed.chars().last())
+                {
+                    collapsed.extend(&chars[i..content_start]);
+                    i = content_start;
+                    raw_hashes = Some(hashes);
+                    last_space = false;
+                    continue;
+                }
+                if c == '\'' && rust_lifetime(&chars, i) {
+                    collapsed.push(c);
+                    last_space = false;
+                    i += 1;
+                    continue;
+                }
+            }
             if c == '"' || c == '\'' || c == '`' {
                 q = Some(c);
                 collapsed.push(c);
@@ -544,8 +659,8 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             }
             i += 1;
         }
-        // Trailing space inside a still-open template is content.
-        if in_template {
+        // Trailing space inside a still-open string is content.
+        if in_template || in_raw.is_some() {
             out_lines.push(format!("{}{}", indent, collapsed));
         } else {
             out_lines.push(format!("{}{}", indent, collapsed.trim_end()));
@@ -1863,6 +1978,20 @@ mod tests {
         assert_eq!(
             minify_code(code, "c"),
             "int count = a- -b;\nreturn count;\nint x;\n"
+        );
+    }
+
+    #[test]
+    fn minify_rust_raw_strings_and_lifetimes() {
+        // Raw-string contents are data: an odd quote before `//`
+        // used to truncate the line, and multi-line raw strings
+        // lost blank lines / space runs. Lifetimes (`&'a str`)
+        // used to be read as char-literal starts, keeping the
+        // trailing comment; real char literals still work.
+        let code = "let s = r#\"say \"hi  // not a comment\"#; // real\nlet m = r#\"\nmulti // line\n\n  spaced   out\n\"#;\nlet b = br##\"bytes \"# still string\"##; /* gone */\nfn f<'a>(x: &'a str) -> &'a str { x } // comment\nlet c = '/'; let d = 2; // gone\nlet r#fn = 1; // raw ident\n";
+        assert_eq!(
+            minify_code(code, "rust"),
+            "let s = r#\"say \"hi  // not a comment\"#;\nlet m = r#\"\nmulti // line\n\n  spaced   out\n\"#;\nlet b = br##\"bytes \"# still string\"##;\nfn f<'a>(x: &'a str) -> &'a str { x }\nlet c = '/'; let d = 2;\nlet r#fn = 1;\n"
         );
     }
 
