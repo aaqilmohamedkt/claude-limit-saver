@@ -198,7 +198,7 @@ fn load_config(command: &str, args: &[String]) -> Config {
         .clone()
         .unwrap_or_else(|| ".clsaver.toml".to_string());
     match fs::read_to_string(&path) {
-        Ok(t) => match Config::try_from_file_text(&t) {
+        Ok(t) => match Config::try_from_file_text(strip_bom(t).as_str()) {
             Ok(cfg) => cfg,
             Err(e) => {
                 eprintln!("clsaver: invalid config {path}: {e}");
@@ -283,10 +283,21 @@ fn clipboard_write(text: &str) -> bool {
     false
 }
 
+/// Strip a leading UTF-8 BOM. Windows editors and PowerShell
+/// (`Out-File`, `Set-Content`) commonly write one; left in place it
+/// made `clsaver json` reject valid JSON, broke the first line of a
+/// transcript/config, and leaked into compressed output.
+fn strip_bom(text: String) -> String {
+    match text.strip_prefix('\u{feff}') {
+        Some(rest) => rest.to_string(),
+        None => text,
+    }
+}
+
 fn read_input(args: &[String]) -> String {
     if has_flag(args, "--clipboard") {
         match clipboard_read() {
-            Some(t) => return t,
+            Some(t) => return strip_bom(t),
             None => {
                 eprintln!("clsaver: no clipboard tool found (pbpaste/wl-paste/xclip/xsel)");
                 exit(1);
@@ -296,7 +307,7 @@ fn read_input(args: &[String]) -> String {
     let pos = positionals(args);
     match pos.first() {
         Some(path) if path != "-" => match fs::read_to_string(path) {
-            Ok(t) => t,
+            Ok(t) => strip_bom(t),
             Err(e) => {
                 eprintln!("clsaver: cannot read {}: {}", path, e);
                 exit(1);
@@ -308,7 +319,7 @@ fn read_input(args: &[String]) -> String {
                 eprintln!("clsaver: cannot read stdin: {}", e);
                 exit(1);
             }
-            buf
+            strip_bom(buf)
         }
     }
 }
@@ -470,6 +481,7 @@ fn watch_command(args: &[String], cfg: &Config) {
             last = modified;
             match fs::read_to_string(&file) {
                 Ok(text) => {
+                    let text = strip_bom(text);
                     let out = compress_with_mode(&text, mode);
                     report_savings("watch", &text, &out);
                     if flag_value(args, "-o").is_some() || has_flag(args, "--copy") {
@@ -592,6 +604,7 @@ fn main() {
                 eprintln!("clsaver: cannot read {}: {}", pos[1], e);
                 exit(1);
             });
+            let (old, new) = (strip_bom(old), strip_bom(new));
             let out = diff_context(&old, &new, 1);
             report_savings("diff vs full file", &new, &out);
             write_output(&rest, &cfg, &out);
@@ -701,7 +714,7 @@ fn main() {
                     eprintln!("clsaver: cannot read {}: {}", file, e);
                     exit(1);
                 });
-                vec![benchmark_one(file, &text)]
+                vec![benchmark_one(file, &strip_bom(text))]
             } else {
                 benchmark_samples()
                     .iter()

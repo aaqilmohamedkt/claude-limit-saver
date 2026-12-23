@@ -388,3 +388,28 @@ fn help_and_version_after_subcommand_do_not_read_stdin() {
         assert!(stdout.starts_with("clsaver "), "args={args:?} {stdout}");
     }
 }
+
+#[test]
+fn utf8_bom_is_stripped_from_input() {
+    // Windows editors / PowerShell write a UTF-8 BOM; it used to make
+    // `json` reject valid JSON and leak into compressed output.
+    let bom = [0xef, 0xbb, 0xbf];
+    let mut json_in = bom.to_vec();
+    json_in.extend_from_slice(br#"{"a": 1}"#);
+    let out = run(&["json"], &json_in);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "{\"a\":1}");
+
+    let path = std::env::temp_dir().join("clsaver-bom-test.txt");
+    let mut file_in = bom.to_vec();
+    file_in.extend_from_slice(b"hello   world\n");
+    std::fs::write(&path, &file_in).unwrap();
+    let out = run(&["compress", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "hello world\n");
+}
