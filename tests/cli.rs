@@ -838,3 +838,21 @@ fn code_keeps_csharp_verbatim_and_interpolated_strings() {
         "var a = 1;\nvar v = @\"a  b // keep\";\nvar i = $\"{dict[\"x // y\"]}\";\n"
     );
 }
+
+#[test]
+fn code_keeps_java_text_blocks_verbatim() {
+    // .java infers java: comments go, text-block body stays.
+    let path = std::env::temp_dir().join("clsaver-java-test.java");
+    std::fs::write(
+        &path,
+        "// header\nString s = \"\"\"\n  a  b // keep\n\n  c\"\"\"; // real\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "String s = \"\"\"\n  a  b // keep\n\n  c\"\"\";\n"
+    );
+}

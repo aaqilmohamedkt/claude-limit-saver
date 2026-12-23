@@ -699,6 +699,18 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     // nested strings, and there are no regex literals (`/` is
     // always division).
     let csharp_lang = matches!(lang_lower.as_str(), "csharp" | "cs" | "c#");
+    // Java text blocks, Kotlin raw strings, Scala triple-quoted
+    // strings, Swift multiline strings and Dart triple-quoted
+    // strings span lines verbatim (Dart also single-quote triples).
+    // Java/Swift/Dart honour backslash escapes inside (Dart unless
+    // raw-prefixed); Kotlin/Scala bodies are raw. None of them
+    // have regex literals, so `/` is always division.
+    let text_block_lang = matches!(
+        lang_lower.as_str(),
+        "java" | "kotlin" | "kt" | "kts" | "scala" | "swift" | "dart"
+    );
+    let dart_lang = lang_lower == "dart";
+    let text_block_escapes = matches!(lang_lower.as_str(), "java" | "swift" | "dart");
     let mut in_html_comment = false;
     let mut in_cdata = false;
     let mut in_raw_text: Option<&'static str> = None;
@@ -715,6 +727,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     let mut in_verbatim = false;
     let mut in_triple_fs = false;
     let mut in_cs_raw: Option<usize> = None;
+    let mut in_text_block: Option<(char, bool)> = None;
     let mut in_pragma = false;
     let mut out_lines: Vec<String> = Vec::new();
     let mut in_block_comment = false;
@@ -775,7 +788,8 @@ pub fn minify_code(code: &str, lang: &str) -> String {
         let started_in_lua_string = matches!(in_lua_long, Some((false, _)));
         let started_in_markup_raw = in_cdata || in_raw_text.is_some();
         let started_in_quoted = in_quoted.is_some();
-        let started_in_fs_string = in_verbatim || in_triple_fs || in_cs_raw.is_some();
+        let started_in_fs_string =
+            in_verbatim || in_triple_fs || in_cs_raw.is_some() || in_text_block.is_some();
         let line_start_in_tag = in_tag;
         let line_start_markup_quote = markup_quote;
         let bytes: Vec<char> = if started_in_template
@@ -887,6 +901,28 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                     if run >= quotes {
                         in_cs_raw = None;
                     }
+                } else {
+                    s.push(c);
+                    i += 1;
+                }
+                continue;
+            }
+            if let Some((q, escapes)) = in_text_block {
+                // Text-block content verbatim until the closing
+                // triple quote; an escaped quote (where the
+                // language has escapes) is content, not a close.
+                if escapes && c == '\\' {
+                    s.push(c);
+                    if let Some(n) = next {
+                        s.push(n);
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                } else if c == q && next == Some(q) && bytes.get(i + 2) == Some(&q) {
+                    s.extend(&bytes[i..i + 3]);
+                    i += 3;
+                    in_text_block = None;
                 } else {
                     s.push(c);
                     i += 1;
@@ -1062,6 +1098,33 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                     // Type variable 'T, not a char literal.
                     s.push(c);
                     i += 1;
+                    continue;
+                }
+            }
+            if text_block_lang {
+                // Triple-quote opener (Dart also single-quote
+                // triples and raw-prefixed forms); the state
+                // branch above copies the body verbatim.
+                let dart_raw = dart_lang
+                    && c == 'r'
+                    && matches!(next, Some('"' | '\''))
+                    && bytes.get(i + 2) == next.as_ref()
+                    && bytes.get(i + 3) == next.as_ref()
+                    && !matches!(s.chars().last(), Some(p) if p.is_ascii_alphanumeric() || p == '_' || p == '$');
+                let triple = (c == '"' && next == Some('"') && bytes.get(i + 2) == Some(&'"'))
+                    || (dart_lang
+                        && c == '\''
+                        && next == Some('\'')
+                        && bytes.get(i + 2) == Some(&'\''));
+                if dart_raw || triple {
+                    let (open_len, q, escapes) = if dart_raw {
+                        (4, next.unwrap(), false)
+                    } else {
+                        (3, c, text_block_escapes)
+                    };
+                    s.extend(&bytes[i..i + open_len]);
+                    i += open_len;
+                    in_text_block = Some((q, escapes));
                     continue;
                 }
             }
@@ -1273,6 +1336,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 && !markup_lang
                 && !paren_comment_lang
                 && !csharp_lang
+                && !text_block_lang
                 && regex_can_start(&s)
             {
                 // Regex literal: copy verbatim so a `//` or quote
@@ -1309,6 +1373,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 || in_verbatim
                 || in_triple_fs
                 || in_cs_raw.is_some()
+                || in_text_block.is_some()
             {
                 out_lines.push(s);
             } else {
@@ -1324,6 +1389,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             || in_verbatim
             || in_triple_fs
             || in_cs_raw.is_some()
+            || in_text_block.is_some()
         {
             s.clone()
         } else {
@@ -1461,6 +1527,49 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 i += 1;
                 continue;
             }
+            if text_block_lang {
+                // Text block on this line: spaces inside are
+                // content. An unterminated body runs to end of
+                // line (its state carries over in the main pass).
+                let dart_raw = dart_lang
+                    && c == 'r'
+                    && matches!(chars.get(i + 1), Some('"' | '\''))
+                    && chars.get(i + 2) == chars.get(i + 1)
+                    && chars.get(i + 3) == chars.get(i + 1)
+                    && !matches!(collapsed.chars().last(), Some(p) if p.is_ascii_alphanumeric() || p == '_' || p == '$');
+                let triple =
+                    (c == '"' && chars.get(i + 1) == Some(&'"') && chars.get(i + 2) == Some(&'"'))
+                        || (dart_lang
+                            && c == '\''
+                            && chars.get(i + 1) == Some(&'\'')
+                            && chars.get(i + 2) == Some(&'\''));
+                if dart_raw || triple {
+                    let (open_len, q, escapes) = if dart_raw {
+                        (4, chars[i + 1], false)
+                    } else {
+                        (3, c, text_block_escapes)
+                    };
+                    let mut end = i + open_len;
+                    while end < chars.len() {
+                        if escapes && chars[end] == '\\' {
+                            end += 2;
+                        } else if chars[end] == q
+                            && chars.get(end + 1) == Some(&q)
+                            && chars.get(end + 2) == Some(&q)
+                        {
+                            end += 3;
+                            break;
+                        } else {
+                            end += 1;
+                        }
+                    }
+                    let end = end.min(chars.len());
+                    collapsed.extend(&chars[i..end]);
+                    last_space = false;
+                    i = end;
+                    continue;
+                }
+            }
             if csharp_lang {
                 // Verbatim / raw / interpolated string on this
                 // line: spaces inside are content. An unterminated
@@ -1564,6 +1673,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 && !markup_lang
                 && !paren_comment_lang
                 && !csharp_lang
+                && !text_block_lang
                 && regex_can_start(&collapsed)
             {
                 // Regex literal verbatim: its spaces are pattern.
@@ -1631,6 +1741,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             || in_verbatim
             || in_triple_fs
             || in_cs_raw.is_some()
+            || in_text_block.is_some()
         {
             out_lines.push(format!("{}{}", indent, collapsed));
         } else {
@@ -3060,6 +3171,29 @@ mod tests {
         assert_eq!(
             minify_code(cs, "csharp"),
             "var a = 1;\nvar v = @\"path // keep  \"\"quoted\"\"\" ;\nvar m = @\"line one\n\n  spaced   out // keep\" ;\nvar r = \"\"\"\n{ \"url\": \"http://x.test\" }\n\n  spaced   out \"\" keep\n\"\"\";\nvar i = $\"value {dict[\"a // b\"]} and {{literal}} {x:0.00}\";\nvar q = (a + b) / c / d;\nvar at = @class;\n"
+        );
+    }
+
+    #[test]
+    fn minify_text_blocks_kept_verbatim() {
+        // Java/Kotlin/Scala/Swift/Dart triple-quoted bodies were
+        // minified as code: a `//` inside truncated the line,
+        // blank lines dropped and space runs collapsed. Real
+        // comments still go and division is not a regex literal.
+        let java = "// header\nString s = \"\"\"\n  hello   // keep\n\n  \\\"\"\" still string\n  world  \"\"\"; // real\nint q = (a + b) / c / d;\n";
+        assert_eq!(
+            minify_code(java, "java"),
+            "String s = \"\"\"\n  hello   // keep\n\n  \\\"\"\" still string\n  world  \"\"\";\nint q = (a + b) / c / d;\n"
+        );
+        let kotlin = "val s = \"\"\"a  b // keep\n\n  c\"\"\" // real\nval t = \"x\"\n";
+        assert_eq!(
+            minify_code(kotlin, "kotlin"),
+            "val s = \"\"\"a  b // keep\n\n  c\"\"\"\nval t = \"x\"\n"
+        );
+        let dart = "var s = r'''a  b // keep\n\n  c'''; // real\nvar t = '''d  e''';\n";
+        assert_eq!(
+            minify_code(dart, "dart"),
+            "var s = r'''a  b // keep\n\n  c''';\nvar t = '''d  e''';\n"
         );
     }
 
