@@ -486,3 +486,34 @@ fn report_commands_honour_output_file() {
         );
     }
 }
+
+#[test]
+fn corrupt_budget_file_fails_loudly_and_is_not_overwritten() {
+    // A corrupt budget file used to be treated as a fresh budget:
+    // `show` reported 0 used and `record` overwrote the file,
+    // destroying the tracked usage with exit 0.
+    let path = std::env::temp_dir().join("clsaver-corrupt-budget-test.txt");
+    let corrupt = "limit_tokens=abc\nused_tokens=99999\n";
+    std::fs::write(&path, corrupt).unwrap();
+    for args in [
+        vec!["budget", "show", "--file", path.to_str().unwrap()],
+        vec!["budget", "record", "10", "--file", path.to_str().unwrap()],
+    ] {
+        let out = run(&args, b"");
+        assert!(!out.status.success(), "args={args:?}");
+        assert!(out.stdout.is_empty(), "args={args:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("invalid budget file"),
+            "args={args:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), corrupt);
+    }
+    // A truncated file (missing used_tokens) is corrupt too, and
+    // `reset` is the explicit way to start over.
+    std::fs::write(&path, "limit_tokens=1000\n").unwrap();
+    let out = run(&["budget", "show", "--file", path.to_str().unwrap()], b"");
+    assert!(!out.status.success());
+    let out = run(&["budget", "reset", "--file", path.to_str().unwrap()], b"");
+    assert!(out.status.success());
+    let _ = std::fs::remove_file(&path);
+}

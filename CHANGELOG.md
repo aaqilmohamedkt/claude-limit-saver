@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- A corrupt/truncated budget file (bad or missing `limit_tokens`/`used_tokens`) now exits non-zero with the error on stderr instead of being silently treated as a fresh budget — previously `budget show` reported 0 used and `budget record` overwrote the file, destroying tracked usage. `budget reset` remains the explicit way to start over; a missing file still starts fresh.
 - `estimate` (including `--transcript`), `analyze` and `benchmark` now honour `-o file`/`--copy`; previously they ignored both, printed the report to stdout, wrote no file, and exited 0.
 - `--copy` (or config `copy = true`) combined with `-o file` now does both; previously it copied to the clipboard and silently never wrote the file, exiting 0.
 - A leading UTF-8 BOM (written by Windows editors and PowerShell `Out-File`/`Set-Content`) is now stripped from file/stdin/clipboard input, `diff`, `watch`, `benchmark` and config files; previously `clsaver json` rejected BOM-prefixed JSON as invalid and the BOM leaked into compressed output.

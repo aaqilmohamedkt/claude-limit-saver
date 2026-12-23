@@ -561,9 +561,12 @@ impl Budget {
                 }
             }
         }
+        // Both keys are required: `to_file_text` always writes both,
+        // so a missing `used_tokens` means a truncated/corrupt file,
+        // not zero usage.
         Some(Budget {
             limit_tokens: limit?,
-            used_tokens: used.unwrap_or(0),
+            used_tokens: used?,
         })
     }
 }

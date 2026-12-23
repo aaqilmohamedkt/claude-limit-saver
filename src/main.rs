@@ -392,10 +392,29 @@ fn budget_command(args: &[String], cfg: &Config) {
         .cloned()
         .unwrap_or_else(|| "show".into());
     let load = |path: &str| -> Budget {
-        fs::read_to_string(path)
-            .ok()
-            .and_then(|t| Budget::from_file_text(&t))
-            .unwrap_or_else(|| Budget::new(limit_flag.unwrap_or(200_000)))
+        // A budget file that exists but is unreadable/corrupt used to
+        // be silently treated as a fresh budget, so `show` reported
+        // 0 used and `record` overwrote the file, destroying the
+        // tracked usage. Only a missing file means "start fresh";
+        // `budget reset` remains the explicit way to start over.
+        match fs::read_to_string(path) {
+            Ok(t) => match Budget::from_file_text(&strip_bom(t)) {
+                Some(b) if b.limit_tokens > 0 => b,
+                _ => {
+                    eprintln!(
+                        "clsaver: invalid budget file {path} (expected limit_tokens/used_tokens; fix it or run `clsaver budget reset --file {path}`)"
+                    );
+                    exit(1);
+                }
+            },
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                Budget::new(limit_flag.unwrap_or(200_000))
+            }
+            Err(e) => {
+                eprintln!("clsaver: cannot read budget file {path}: {e}");
+                exit(1);
+            }
+        }
     };
     let save = |path: &str, b: &Budget| {
         if let Err(e) = fs::write(path, b.to_file_text()) {
