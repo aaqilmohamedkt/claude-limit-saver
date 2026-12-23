@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- Flags that belong to another command (e.g. `estimate --json`, `compress --max-tokens 1`, `benchmark --clipboard`, `config init -o file`) now exit non-zero with the error on stderr instead of being silently ignored with exit 0. `watch` also now honours config `copy = true`.
 - `budget show|record|reset` and `config show` now honour `-o file`/`--copy`; previously they ignored both, printed to stdout, wrote no file, and exited 0.
 - A corrupt/truncated budget file (bad or missing `limit_tokens`/`used_tokens`) now exits non-zero with the error on stderr instead of being silently treated as a fresh budget — previously `budget show` reported 0 used and `budget record` overwrote the file, destroying tracked usage. `budget reset` remains the explicit way to start over; a missing file still starts fresh.
 - `estimate` (including `--transcript`), `analyze` and `benchmark` now honour `-o file`/`--copy`; previously they ignored both, printed the report to stdout, wrote no file, and exited 0.

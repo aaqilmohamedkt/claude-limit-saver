@@ -176,6 +176,51 @@ fn validate_positionals(command: &str, args: &[String]) {
     }
 }
 
+/// Flags that are valid for some other command used to be silently
+/// ignored here: `estimate --json` printed the human report,
+/// `compress --max-tokens 1` did not chunk, `benchmark --clipboard`
+/// benchmarked the built-in samples, all with exit 0. Reject any
+/// flag the command does not actually honour.
+fn validate_command_flags(command: &str, args: &[String]) {
+    const IO: &[&str] = &["-o", "--copy", "--clipboard", "--config"];
+    const OUT: &[&str] = &["-o", "--copy", "--config"];
+    let config_init =
+        command == "config" && positionals(args).first().map(|a| a.as_str()) == Some("init");
+    let mut allowed: Vec<&str> = match command {
+        "compress" => [IO, &["--mode", "--auto"]].concat(),
+        "code" => [IO, &["--lang"]].concat(),
+        "logs" | "cache" | "summarize" => IO.to_vec(),
+        "json" => [IO, &["--mode"]].concat(),
+        "diff" | "benchmark" | "bench" => OUT.to_vec(),
+        "estimate" => [IO, &["--model", "--transcript"]].concat(),
+        "analyze" => [IO, &["--json"]].concat(),
+        "chunk" => [IO, &["--max-tokens"]].concat(),
+        "watch" => [OUT, &["--mode", "--interval-ms", "--max-runs"]].concat(),
+        "config" if config_init => vec!["--config"],
+        "config" => OUT.to_vec(),
+        "budget" => [OUT, &["--model", "--limit", "--file"]].concat(),
+        _ => return, // help/version/unknown: dispatch reports it
+    };
+    allowed.extend(["--help", "-h", "--version", "-V"]);
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "-" || !a.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        let name = a.split_once('=').map(|(n, _)| n).unwrap_or(a.as_str());
+        if !allowed.contains(&name) {
+            eprintln!("clsaver: flag '{name}' does not apply to '{command}' (see clsaver --help)");
+            exit(1);
+        }
+        if VALUE_FLAGS.contains(&name) && !a.contains('=') {
+            i += 1; // skip the value
+        }
+        i += 1;
+    }
+}
+
 fn load_config(command: &str, args: &[String]) -> Config {
     // Help/version and `config init` (which creates the file) must not
     // require a readable, valid config first.
@@ -515,7 +560,7 @@ fn watch_command(args: &[String], cfg: &Config) {
                     let text = strip_bom(text);
                     let out = compress_with_mode(&text, mode);
                     report_savings("watch", &text, &out);
-                    if flag_value(args, "-o").is_some() || has_flag(args, "--copy") {
+                    if flag_value(args, "-o").is_some() || has_flag(args, "--copy") || cfg.copy {
                         write_output(args, cfg, &out);
                     } else {
                         print!("{}", out);
@@ -563,6 +608,7 @@ fn main() {
         println!("clsaver {}", env!("CARGO_PKG_VERSION"));
         return;
     }
+    validate_command_flags(command, &rest);
     validate_positionals(command, &rest);
     let cfg = load_config(command, &rest);
     let mode = mode_of(&rest, &cfg);

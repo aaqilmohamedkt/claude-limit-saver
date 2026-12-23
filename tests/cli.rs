@@ -560,3 +560,36 @@ fn budget_and_config_show_honour_output_file() {
     }
     let _ = std::fs::remove_file(&budget_file);
 }
+
+#[test]
+fn flags_for_other_commands_fail_loudly() {
+    // Flags valid elsewhere used to be silently ignored here:
+    // `estimate --json` printed the human report, `compress
+    // --max-tokens 1` did not chunk, `benchmark --clipboard`
+    // benchmarked the built-in samples — all exit 0.
+    for args in [
+        vec!["estimate", "--json"],
+        vec!["compress", "--max-tokens", "1"],
+        vec!["compress", "--lang", "rust"],
+        vec!["benchmark", "--clipboard"],
+        vec!["diff", "--clipboard", "a.txt", "b.txt"],
+        vec!["analyze", "--transcript"],
+        vec!["budget", "show", "--mode", "aggressive"],
+        vec!["config", "init", "-o", "elsewhere.toml"],
+        vec!["watch", "--json", "context.md"],
+    ] {
+        let out = run(&args, b"hello\n");
+        assert!(!out.status.success(), "args={args:?}");
+        assert!(out.stdout.is_empty(), "args={args:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("does not apply to"),
+            "args={args:?} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    // Flags that do apply still work.
+    let out = run(&["analyze", "--json"], b"hello world\n");
+    assert!(out.status.success());
+    let out = run(&["chunk", "--max-tokens", "10"], b"hello world\n");
+    assert!(out.status.success());
+}
