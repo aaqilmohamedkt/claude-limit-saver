@@ -819,10 +819,11 @@ fn php_heredoc_label(bytes: &[char], i: usize) -> Option<String> {
     )
 }
 
-/// A C# string opener at `i`: verbatim `@"..."` (also `$@"`/`@$"`),
-/// raw `"""..."""` (3+ quotes, optional `$` prefix), or interpolated
+/// A C# string opener at `i`: verbatim `@"..."`, interpolated
+/// verbatim `$@"..."`/`@$"...` (F# shares both), raw
+/// `"""..."""` (3+ quotes, optional `$` prefix), or interpolated
 /// `$"..."`. Returns (kind, opener length, raw quote count).
-/// Kind: 0 verbatim, 1 raw, 2 interpolated.
+/// Kind: 0 verbatim, 1 raw, 2 interpolated, 5 interpolated verbatim.
 fn csharp_string_open(chars: &[char], i: usize) -> Option<(u8, usize, usize)> {
     // Verbatim, optionally interpolated.
     if chars[i] == '@' && chars.get(i + 1) == Some(&'"') {
@@ -832,7 +833,7 @@ fn csharp_string_open(chars: &[char], i: usize) -> Option<(u8, usize, usize)> {
         || (chars[i] == '@' && chars.get(i + 1) == Some(&'$')))
         && chars.get(i + 2) == Some(&'"')
     {
-        return Some((0, 3, 0));
+        return Some((5, 3, 0));
     }
     // Raw: optional `$`s then 3+ quotes.
     let mut j = i;
@@ -888,7 +889,8 @@ fn csharp_string_end(chars: &[char], start: usize, kind: u8, quotes: usize) -> O
             }
             None
         }
-        2 => csharp_interpolated_end(chars, start),
+        2 => csharp_interpolated_end(chars, start, false),
+        5 => csharp_interpolated_end(chars, start, true),
         _ => {
             let q = if kind == 4 { '\'' } else { '"' };
             while j < chars.len() {
@@ -903,17 +905,21 @@ fn csharp_string_end(chars: &[char], start: usize, kind: u8, quotes: usize) -> O
     }
 }
 
-/// End (exclusive) of a C# interpolated string whose text starts at
-/// `start` (just past `$"`), or None if it does not close on this
-/// line. Holes `{...}` are scanned as code: nested strings/chars and
-/// comments inside a hole must not end the string early — treating
-/// the first inner quote as the close used to truncate
-/// `$"{dict["a // b"]}"` at the `//`. `{{`/`}}` are literal braces.
-fn csharp_interpolated_end(chars: &[char], start: usize) -> Option<usize> {
+/// End (exclusive) of a C#/F# interpolated string whose text starts
+/// at `start` (just past the opener), or None if it does not close
+/// on this line. Holes `{...}` are scanned as code: nested
+/// strings/chars and comments inside a hole must not end the string
+/// early — treating the first inner quote as the close used to
+/// truncate `$"{dict["a // b"]}"` at the `//`. `{{`/`}}` are
+/// literal braces. With `verbatim` (`$@"..."`/`@$"...`) the text
+/// follows verbatim rules instead: `""` is an escaped quote and
+/// backslashes are literal.
+fn csharp_interpolated_end(chars: &[char], start: usize, verbatim: bool) -> Option<usize> {
     let mut j = start;
     while j < chars.len() {
         match chars[j] {
-            '\\' => j += 2,
+            '\\' if !verbatim => j += 2,
+            '"' if verbatim && chars.get(j + 1) == Some(&'"') => j += 2,
             '"' => return Some(j + 1),
             '{' if chars.get(j + 1) == Some(&'{') => j += 2,
             '}' if chars.get(j + 1) == Some(&'}') => j += 2,
@@ -1500,6 +1506,17 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                     } else {
                         3
                     };
+                    // Interpolated verbatim closing on this line:
+                    // copy whole so a hole containing a nested
+                    // string is not cut at a `//` inside the hole;
+                    // a multi-line body uses the state branch.
+                    if verbatim_open && open_len == 3 {
+                        if let Some(end) = csharp_string_end(&bytes, i + open_len, 5, 0) {
+                            s.extend(&bytes[i..end]);
+                            i = end;
+                            continue;
+                        }
+                    }
                     s.extend(&bytes[i..i + open_len]);
                     i += open_len;
                     if verbatim_open {
@@ -1508,6 +1525,17 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                         in_triple_fs = true;
                     }
                     continue;
+                }
+                if c == '$' && next == Some('"') && bytes.get(i + 2) != Some(&'"') {
+                    // Interpolated $"...": copy whole if it closes
+                    // on this line (holes scanned as code);
+                    // otherwise fall through to plain quote
+                    // handling below.
+                    if let Some(end) = csharp_string_end(&bytes, i + 2, 2, 0) {
+                        s.extend(&bytes[i..end]);
+                        i = end;
+                        continue;
+                    }
                 }
                 if c == '\'' && rust_lifetime(&bytes, i) {
                     // Type variable 'T, not a char literal.
@@ -1611,13 +1639,24 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             }
             if csharp_lang {
                 if let Some((kind, open_len, quotes)) = csharp_string_open(&bytes, i) {
-                    if kind == 2 {
-                        // Interpolated: copy whole if it closes on
-                        // this line; otherwise fall through to the
+                    if kind == 2 || kind == 5 {
+                        // Interpolated (verbatim or not): copy
+                        // whole if it closes on this line so holes
+                        // containing nested strings are not cut at
+                        // a `//` inside the hole. A multi-line
+                        // interpolated verbatim body falls back to
+                        // the verbatim state branch; a plain
+                        // interpolated string falls through to the
                         // plain quote handling below.
                         if let Some(end) = csharp_string_end(&bytes, i + open_len, kind, quotes) {
                             s.extend(&bytes[i..end]);
                             i = end;
+                            continue;
+                        }
+                        if kind == 5 {
+                            s.extend(&bytes[i..i + open_len]);
+                            i += open_len;
+                            in_verbatim = true;
                             continue;
                         }
                     } else {
@@ -2190,7 +2229,12 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                         3
                     };
                     let mut end = i + open_len;
-                    if verbatim_open {
+                    if verbatim_open && open_len == 3 {
+                        // Interpolated verbatim: holes are code, a
+                        // nested string inside one must not end
+                        // the body (and its spaces) early.
+                        end = csharp_string_end(&chars, i + open_len, 5, 0).unwrap_or(chars.len());
+                    } else if verbatim_open {
                         while end < chars.len() {
                             if chars[end] == '"' {
                                 if chars.get(end + 1) == Some(&'"') {
@@ -2217,6 +2261,16 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                     last_space = false;
                     i = end;
                     continue;
+                }
+                if c == '$' && chars.get(i + 1) == Some(&'"') && chars.get(i + 2) != Some(&'"') {
+                    // Interpolated $"...": spaces inside are
+                    // content, holes scanned as code.
+                    if let Some(end) = csharp_string_end(&chars, i + 2, 2, 0) {
+                        collapsed.extend(&chars[i..end]);
+                        last_space = false;
+                        i = end;
+                        continue;
+                    }
                 }
                 if c == '\'' && rust_lifetime(&chars, i) {
                     collapsed.push(c);
@@ -3867,6 +3921,25 @@ mod tests {
         assert_eq!(
             minify_code(dart, "dart"),
             "var s = 'url ${dict['a // b']} end';\nvar t = \"x ${foo('y // z')}  spaced   inside\";\nvar u = r'raw ${literal} \\';\nvar w = 1;\n"
+        );
+    }
+
+    #[test]
+    fn minify_interpolated_verbatim_holes_keep_nested_strings() {
+        // A nested string inside a C#/F# $@"..." hole ended the
+        // verbatim body at its first quote, so a `//` inside the
+        // hole truncated the line. Holes are scanned as code;
+        // verbatim text keeps `""` escapes, literal backslashes
+        // and `{{`/`}}` braces. F# $"..." holes work the same.
+        let cs = "// header\nvar s = $@\"url {dict[\"a // b\"]} end\"; // real\nvar t = @$\"say \"\"hi\"\" {{x}} {foo(\"y // z\", '}')}  spaced   inside\";\nvar u = $@\"path C:\\temp {x}\"; // tail\nvar w = 1; // tail\n";
+        assert_eq!(
+            minify_code(cs, "csharp"),
+            "var s = $@\"url {dict[\"a // b\"]} end\";\nvar t = @$\"say \"\"hi\"\" {{x}} {foo(\"y // z\", '}')}  spaced   inside\";\nvar u = $@\"path C:\\temp {x}\";\nvar w = 1;\n"
+        );
+        let fs = "// header\nlet s = $@\"url {dict[\"a // b\"]} end\" // real\nlet t = $\"x {foo(\"y // z\")}  spaced   inside\"\nlet w = 1 // tail\n";
+        assert_eq!(
+            minify_code(fs, "fsharp"),
+            "let s = $@\"url {dict[\"a // b\"]} end\"\nlet t = $\"x {foo(\"y // z\")}  spaced   inside\"\nlet w = 1\n"
         );
     }
 

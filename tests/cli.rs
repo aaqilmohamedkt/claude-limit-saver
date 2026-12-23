@@ -953,3 +953,23 @@ fn code_keeps_dollar_interpolation_holes_verbatim() {
         "val s = \"url ${dict[\"a // b\"]} end\"\nval w = 1\n"
     );
 }
+
+#[test]
+fn code_keeps_interpolated_verbatim_holes_verbatim() {
+    // .cs infers csharp: a nested string inside a $@"..." hole
+    // must not end the verbatim body, so a `//` inside the hole
+    // is not a comment.
+    let path = std::env::temp_dir().join("clsaver-csharp-interp-verbatim-test.cs");
+    std::fs::write(
+        &path,
+        "var s = $@\"url {dict[\"a // b\"]} end\"; // real\nvar w = 1;\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "var s = $@\"url {dict[\"a // b\"]} end\";\nvar w = 1;\n"
+    );
+}
