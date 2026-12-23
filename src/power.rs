@@ -829,6 +829,223 @@ fn dollar_hole_end(chars: &[char], start: usize, kind: u8) -> Option<usize> {
     None
 }
 
+/// One frame of an interpolation hole inside a triple-quoted
+/// body that spans lines: hole code (brace depth for
+/// Kotlin/Scala/Dart `${...}`, paren depth for Swift `\(...)`),
+/// a nested string, or a block comment. The stack persists
+/// across lines, so a nested triple-quoted string inside a
+/// multi-line hole cannot close the outer body early.
+#[derive(Clone, Copy)]
+enum TextHoleFrame {
+    Code(usize),
+    Triple(char, bool),
+    Single(char, bool),
+    SwiftRaw(usize, bool),
+    BlockComment(usize),
+}
+
+/// Scan interpolation-hole content in `chars` from `start`,
+/// updating `stack`; returns the index where the outermost hole
+/// closed, or `chars.len()` if it is still open at line end
+/// (state carries to the next line). Everything scanned is
+/// string content copied verbatim by the caller; this only
+/// tracks state. `swift` selects `\(...)` holes, otherwise
+/// `kind` is the dollar kind (0 Kotlin, 1 Scala, 2 Dart). A
+/// `//` comment in hole code runs to the line end.
+fn text_hole_scan(
+    chars: &[char],
+    start: usize,
+    stack: &mut Vec<TextHoleFrame>,
+    swift: bool,
+    kind: u8,
+) -> usize {
+    let mut j = start;
+    while j < chars.len() && !stack.is_empty() {
+        let c = chars[j];
+        let next = chars.get(j + 1).copied();
+        match *stack.last().unwrap() {
+            TextHoleFrame::BlockComment(depth) => {
+                if (swift || kind != 2) && c == '/' && next == Some('*') {
+                    *stack.last_mut().unwrap() = TextHoleFrame::BlockComment(depth + 1);
+                    j += 2;
+                } else if c == '*' && next == Some('/') {
+                    if depth == 1 {
+                        stack.pop();
+                    } else {
+                        *stack.last_mut().unwrap() = TextHoleFrame::BlockComment(depth - 1);
+                    }
+                    j += 2;
+                } else {
+                    j += 1;
+                }
+            }
+            TextHoleFrame::Triple(q, raw) => {
+                if !raw
+                    && ((swift && c == '\\' && next == Some('('))
+                        || (!swift && c == '$' && next == Some('{')))
+                {
+                    stack.push(TextHoleFrame::Code(1));
+                    j += 2;
+                } else if (!swift && kind == 1 && c == '$' && next == Some('$'))
+                    || (!raw && (swift || kind == 2) && c == '\\')
+                {
+                    j += 2;
+                } else if c == q && next == Some(q) && chars.get(j + 2) == Some(&q) {
+                    stack.pop();
+                    j += 3;
+                } else {
+                    j += 1;
+                }
+            }
+            TextHoleFrame::Single(q, raw) => {
+                if !raw
+                    && ((swift && c == '\\' && next == Some('('))
+                        || (!swift && c == '$' && next == Some('{')))
+                {
+                    stack.push(TextHoleFrame::Code(1));
+                    j += 2;
+                } else if (!swift && kind == 1 && c == '$' && next == Some('$'))
+                    || (!raw && c == '\\')
+                {
+                    j += 2;
+                } else if c == q {
+                    stack.pop();
+                    j += 1;
+                } else {
+                    j += 1;
+                }
+            }
+            TextHoleFrame::SwiftRaw(hashes, multiline) => {
+                // Raw hole is `\` + hashes + `(`; a bare `\(`
+                // is literal text.
+                let hole = c == '\\'
+                    && (0..hashes).all(|k| chars.get(j + 1 + k) == Some(&'#'))
+                    && chars.get(j + 1 + hashes) == Some(&'(');
+                if hole {
+                    stack.push(TextHoleFrame::Code(1));
+                    j += 2 + hashes;
+                } else if let Some(len) = swift_raw_close_len(chars, j, hashes, multiline) {
+                    stack.pop();
+                    j += len;
+                } else {
+                    j += 1;
+                }
+            }
+            TextHoleFrame::Code(depth) => {
+                if c == '/' && next == Some('/') {
+                    return chars.len();
+                } else if c == '/' && next == Some('*') {
+                    stack.push(TextHoleFrame::BlockComment(1));
+                    j += 2;
+                } else if swift {
+                    if let Some((hashes, content_start, multiline)) = swift_raw_open(chars, j) {
+                        match swift_string_end(chars, content_start, hashes, multiline) {
+                            Some(end) => j = end,
+                            None => {
+                                stack.push(TextHoleFrame::SwiftRaw(hashes, multiline));
+                                j = content_start;
+                            }
+                        }
+                    } else if c == '"' {
+                        let multiline = next == Some('"') && chars.get(j + 2) == Some(&'"');
+                        let content_start = if multiline { j + 3 } else { j + 1 };
+                        match swift_string_end(chars, content_start, 0, multiline) {
+                            Some(end) => j = end,
+                            None if multiline => {
+                                stack.push(TextHoleFrame::Triple('"', false));
+                                j = content_start;
+                            }
+                            None => {
+                                stack.push(TextHoleFrame::Single('"', false));
+                                j = content_start;
+                            }
+                        }
+                    } else if c == '(' {
+                        *stack.last_mut().unwrap() = TextHoleFrame::Code(depth + 1);
+                        j += 1;
+                    } else if c == ')' {
+                        if depth == 1 {
+                            stack.pop();
+                        } else {
+                            *stack.last_mut().unwrap() = TextHoleFrame::Code(depth - 1);
+                        }
+                        j += 1;
+                    } else {
+                        j += 1;
+                    }
+                } else {
+                    let triple = (c == '"' || (kind == 2 && c == '\''))
+                        && next == Some(c)
+                        && chars.get(j + 2) == Some(&c);
+                    let dart_raw = kind == 2
+                        && c == 'r'
+                        && matches!(next, Some('"' | '\''))
+                        && !matches!(chars.get(j.wrapping_sub(1)), Some(p) if j > 0 && (p.is_alphanumeric() || *p == '_' || *p == '$'));
+                    if triple {
+                        match dollar_triple_end(chars, j + 3, c, kind) {
+                            Some(end) => j = end,
+                            None => {
+                                stack.push(TextHoleFrame::Triple(c, false));
+                                j += 3;
+                            }
+                        }
+                    } else if dart_raw {
+                        let q = next.unwrap();
+                        if chars.get(j + 2) == Some(&q) && chars.get(j + 3) == Some(&q) {
+                            stack.push(TextHoleFrame::Triple(q, true));
+                            j += 4;
+                        } else {
+                            stack.push(TextHoleFrame::Single(q, true));
+                            j += 2;
+                        }
+                    } else if c == '"' || (kind == 2 && c == '\'') {
+                        match dollar_string_end(chars, j + 1, c, kind) {
+                            Some(end) => j = end,
+                            None => {
+                                stack.push(TextHoleFrame::Single(c, false));
+                                j += 1;
+                            }
+                        }
+                    } else if c == '\'' {
+                        // Kotlin/Scala char literal, skipped whole
+                        // when it closes on this line.
+                        let mut k = j + 1;
+                        loop {
+                            match chars.get(k) {
+                                None => break,
+                                Some('\\') => k += 2,
+                                Some('\'') => {
+                                    k += 1;
+                                    break;
+                                }
+                                Some(_) => k += 1,
+                            }
+                        }
+                        j = if k > j + 1 && chars.get(k - 1) == Some(&'\'') {
+                            k
+                        } else {
+                            j + 1
+                        };
+                    } else if c == '{' {
+                        *stack.last_mut().unwrap() = TextHoleFrame::Code(depth + 1);
+                        j += 1;
+                    } else if c == '}' {
+                        if depth == 1 {
+                            stack.pop();
+                        } else {
+                            *stack.last_mut().unwrap() = TextHoleFrame::Code(depth - 1);
+                        }
+                        j += 1;
+                    } else {
+                        j += 1;
+                    }
+                }
+            }
+        }
+    }
+    j
+}
+
 /// Is the `'` at `i` a Rust lifetime/label (`'a`, `'static`,
 /// `'outer:`) rather than a char literal (`'a'`, `'\n'`)? A
 /// lifetime is an identifier not followed by a closing quote;
@@ -1368,6 +1585,9 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     let mut in_cs_raw: Option<(usize, usize)> = None;
     // (quote, escapes, interpolates `${...}` holes)
     let mut in_text_block: Option<(char, bool, bool)> = None;
+    // Interpolation hole spanning lines inside a text block.
+    let mut text_hole: Vec<TextHoleFrame> = Vec::new();
+    let mut text_hole_swift = false;
     let mut in_swift_raw: Option<(usize, bool)> = None;
     let mut in_swift_regex: Option<usize> = None;
     let mut in_pragma = false;
@@ -1635,6 +1855,22 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 // A `${...}` hole is code: a triple-quoted string
                 // inside one must not close the outer body, or
                 // the `//` after it truncates the line.
+                if !text_hole.is_empty() {
+                    // Hole spanning lines: scan as code (nested
+                    // strings/comments tracked across lines) so a
+                    // nested triple-quoted string cannot close
+                    // the outer body and truncate at a `//`.
+                    let end = text_hole_scan(
+                        &bytes,
+                        i,
+                        &mut text_hole,
+                        text_hole_swift,
+                        dollar_kind.unwrap_or(0),
+                    );
+                    s.extend(&bytes[i..end]);
+                    i = end;
+                    continue;
+                }
                 if interpolated && dollar_kind == Some(1) && c == '$' && next == Some('$') {
                     // Scala `$$` is a literal dollar, no hole.
                     s.extend(&bytes[i..i + 2]);
@@ -1642,13 +1878,37 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                     continue;
                 }
                 if interpolated && c == '$' && next == Some('{') {
-                    if let Some(end) =
-                        dollar_kind.and_then(|kind| dollar_hole_end(&bytes, i + 2, kind))
-                    {
-                        s.extend(&bytes[i..end]);
-                        i = end;
-                        continue;
+                    match dollar_kind.and_then(|kind| dollar_hole_end(&bytes, i + 2, kind)) {
+                        Some(end) => {
+                            s.extend(&bytes[i..end]);
+                            i = end;
+                        }
+                        None => {
+                            // Hole spans lines: track it as code
+                            // across lines instead of falling
+                            // through to literal body text.
+                            text_hole.push(TextHoleFrame::Code(1));
+                            text_hole_swift = false;
+                            s.extend(&bytes[i..i + 2]);
+                            i += 2;
+                        }
                     }
+                    continue;
+                }
+                if swift_lang && c == '\\' && next == Some('(') {
+                    match swift_interpolation_end(&bytes, i + 2) {
+                        Some(end) => {
+                            s.extend(&bytes[i..end]);
+                            i = end;
+                        }
+                        None => {
+                            text_hole.push(TextHoleFrame::Code(1));
+                            text_hole_swift = true;
+                            s.extend(&bytes[i..i + 2]);
+                            i += 2;
+                        }
+                    }
+                    continue;
                 }
                 if escapes && c == '\\' {
                     s.push(c);
@@ -2583,6 +2843,16 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                         let end = dollar_kind
                             .and_then(|kind| dollar_triple_end(&chars, i + 3, c, kind))
                             .unwrap_or(chars.len());
+                        collapsed.extend(&chars[i..end]);
+                        last_space = false;
+                        i = end;
+                        continue;
+                    }
+                    if swift_lang && !dart_raw {
+                        // Swift multiline body: `\(` holes are
+                        // code, a nested `"""` inside one must
+                        // not end the body (and its spaces) early.
+                        let end = swift_string_end(&chars, i + 3, 0, true).unwrap_or(chars.len());
                         collapsed.extend(&chars[i..end]);
                         last_space = false;
                         i = end;
@@ -4386,6 +4656,37 @@ mod tests {
         assert_eq!(
             minify_code(dart, "dart"),
             "var s = '''url ${dict['''x // y''']} end''';\nvar t = r'''raw ${literal} // keep''';\nvar w = 1;\n"
+        );
+    }
+
+    #[test]
+    fn minify_multiline_holes_keep_nested_triples() {
+        // A `${...}` / `\(...)` hole spanning lines fell back to
+        // literal body text: a nested triple-quoted string in
+        // the hole closed the outer body at its first `"""`,
+        // truncating the line at the `//` inside the hole and
+        // desyncing every line after it. Holes are now tracked
+        // as code across lines.
+        let kotlin = "val s = \"\"\"v ${f(\"\"\"x // y\"\"\")\n  } end\"\"\" // real\nval t = \"\"\"v ${f(\"\"\"\nx // y\n\"\"\")} end\"\"\"\nval w = 1 // tail\n";
+        assert_eq!(
+            minify_code(kotlin, "kotlin"),
+            "val s = \"\"\"v ${f(\"\"\"x // y\"\"\")\n  } end\"\"\"\nval t = \"\"\"v ${f(\"\"\"\nx // y\n\"\"\")} end\"\"\"\nval w = 1\n"
+        );
+        let scala =
+            "val s = s\"\"\"v ${f(\"\"\"x // y\"\"\")\n  } end\"\"\" // real\nval w = 1 // tail\n";
+        assert_eq!(
+            minify_code(scala, "scala"),
+            "val s = s\"\"\"v ${f(\"\"\"x // y\"\"\")\n  } end\"\"\"\nval w = 1\n"
+        );
+        let dart = "var s = '''v ${f('''x // y''')\n  } end'''; // real\nvar w = 1; // tail\n";
+        assert_eq!(
+            minify_code(dart, "dart"),
+            "var s = '''v ${f('''x // y''')\n  } end''';\nvar w = 1;\n"
+        );
+        let swift = "let s = \"\"\"\nv \\(f(\"\"\"\nx // y\n\"\"\")) end\n\"\"\" // real\nlet t = \"\"\"v \\(dict[\"x // y\"]\n  .count) end\"\"\"\nlet w = 1 // tail\n";
+        assert_eq!(
+            minify_code(swift, "swift"),
+            "let s = \"\"\"\nv \\(f(\"\"\"\nx // y\n\"\"\")) end\n\"\"\"\nlet t = \"\"\"v \\(dict[\"x // y\"]\n  .count) end\"\"\"\nlet w = 1\n"
         );
     }
 
