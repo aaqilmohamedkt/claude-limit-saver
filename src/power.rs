@@ -280,6 +280,104 @@ fn regex_end(chars: &[char], start: usize) -> usize {
     chars.len()
 }
 
+/// One frame of an open JS/TS template literal: literal text, a
+/// `${...}` hole (brace depth), or a `/* ... */` comment inside a
+/// hole. The stack persists across lines, so a hole spanning lines
+/// (or containing a nested template) is still scanned as code.
+#[derive(Clone, Copy)]
+enum JsTemplateFrame {
+    Text,
+    Hole(usize),
+    BlockComment,
+}
+
+/// Scan JS/TS template-literal content in `chars` from `start`
+/// with `stack` holding the open frames (top last). Returns the
+/// index just past the closing backtick of the outermost template,
+/// or the line end if it is still open (stack then carries the
+/// state to the next line). `${...}` holes are code: nested
+/// templates/strings/regexes/comments inside one must not close
+/// the outer template, or a `//` inside the hole truncates the
+/// line. A `//` comment inside a hole runs to the line end.
+fn js_template_scan(chars: &[char], start: usize, stack: &mut Vec<JsTemplateFrame>) -> usize {
+    let mut i = start;
+    while i < chars.len() {
+        match *stack.last().unwrap() {
+            JsTemplateFrame::Text => match chars[i] {
+                '\\' => i += 2,
+                '`' => {
+                    stack.pop();
+                    i += 1;
+                    if stack.is_empty() {
+                        return i;
+                    }
+                }
+                '$' if chars.get(i + 1) == Some(&'{') => {
+                    stack.push(JsTemplateFrame::Hole(1));
+                    i += 2;
+                }
+                _ => i += 1,
+            },
+            JsTemplateFrame::BlockComment => {
+                if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                    stack.pop();
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            JsTemplateFrame::Hole(depth) => match chars[i] {
+                '"' | '\'' => {
+                    let q = chars[i];
+                    i += 1;
+                    while i < chars.len() && chars[i] != q {
+                        if chars[i] == '\\' {
+                            i += 1;
+                        }
+                        i += 1;
+                    }
+                    i = (i + 1).min(chars.len());
+                }
+                '`' => {
+                    stack.push(JsTemplateFrame::Text);
+                    i += 1;
+                }
+                '{' => {
+                    *stack.last_mut().unwrap() = JsTemplateFrame::Hole(depth + 1);
+                    i += 1;
+                }
+                '}' => {
+                    if depth == 1 {
+                        stack.pop();
+                    } else {
+                        *stack.last_mut().unwrap() = JsTemplateFrame::Hole(depth - 1);
+                    }
+                    i += 1;
+                }
+                '/' if chars.get(i + 1) == Some(&'/') => return chars.len(),
+                '/' if chars.get(i + 1) == Some(&'*') => {
+                    stack.push(JsTemplateFrame::BlockComment);
+                    i += 2;
+                }
+                '/' if regex_can_start(&chars[..i].iter().collect::<String>()) => {
+                    i = regex_end(chars, i);
+                }
+                _ => i += 1,
+            },
+        }
+    }
+    chars.len()
+}
+
+/// End (exclusive) of a JS/TS template literal whose body starts
+/// at `start` (just past the opening backtick), or None if it
+/// does not close on this line.
+fn js_template_end(chars: &[char], start: usize) -> Option<usize> {
+    let mut stack = vec![JsTemplateFrame::Text];
+    let end = js_template_scan(chars, start, &mut stack);
+    stack.is_empty().then_some(end)
+}
+
 /// Strip a trailing `#` comment from a hash-language line, keeping
 /// `#` inside quotes and `#` glued to a word (URL fragments, shell
 /// `${var#pat}`). `triple` carries Python/Julia `"""`/`'''` state
@@ -1162,6 +1260,9 @@ pub fn minify_code(code: &str, lang: &str) -> String {
         "javascript" | "typescript" | "js" | "ts" | "jsx" | "tsx" | "mjs" | "cjs" | "go" | "golang"
     );
     let go_raw = matches!(lang_lower.as_str(), "go" | "golang");
+    // JS/TS template literals interpolate `${...}` holes (Go raw
+    // strings do not); holes are scanned as code, across lines.
+    let js_lang = template_lang && !go_raw;
     // Rust raw strings span lines and may contain quotes, `//`,
     // blank lines and space runs: all content, never comments.
     let rust_lang = matches!(lang_lower.as_str(), "rust" | "rs");
@@ -1274,6 +1375,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     let mut block_depth = 0usize;
     let mut in_triple_quote: Option<char> = None;
     let mut in_template = false;
+    let mut js_template: Vec<JsTemplateFrame> = Vec::new();
     let mut in_raw: Option<usize> = None;
     for raw in code.lines() {
         let line = raw.trim_end();
@@ -1324,7 +1426,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
         // that starts inside a template/raw string is string content
         // until the closing backtick: keep it verbatim (trailing
         // space included), so use the raw line, not the trimmed one.
-        let started_in_template = in_template;
+        let started_in_template = in_template || !js_template.is_empty();
         let started_in_raw = in_raw.is_some();
         let started_in_lua_string = matches!(in_lua_long, Some((false, _)));
         let started_in_markup_raw = in_cdata || in_raw_text.is_some();
@@ -1351,7 +1453,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
         };
         let mut s = String::new();
         let mut i = 0;
-        let mut quote: Option<char> = if started_in_template {
+        let mut quote: Option<char> = if started_in_template && js_template.is_empty() {
             Some('`')
         } else if markup_lang {
             markup_quote
@@ -1361,6 +1463,16 @@ pub fn minify_code(code: &str, lang: &str) -> String {
         while i < bytes.len() {
             let c = bytes[i];
             let next = bytes.get(i + 1).copied();
+            if !js_template.is_empty() {
+                // Inside a JS/TS template literal (possibly in a
+                // `${...}` hole spanning lines): copy verbatim
+                // until the outermost backtick closes, then let
+                // the rest of the line process normally.
+                let end = js_template_scan(&bytes, i, &mut js_template);
+                s.extend(&bytes[i..end]);
+                i = end;
+                continue;
+            }
             if block_depth > 0 {
                 if nested_block_lang && c == '/' && next == Some('*') {
                     block_depth += 1;
@@ -2090,6 +2202,18 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 i += 1;
                 continue;
             }
+            if js_lang && c == '`' {
+                // Template literal: scan `${...}` holes as code
+                // so a nested template inside one does not close
+                // the outer string and truncate at a `//` in the
+                // hole. Still open at line end: the frame stack
+                // carries over to the next line.
+                js_template.push(JsTemplateFrame::Text);
+                let end = js_template_scan(&bytes, i + 1, &mut js_template);
+                s.extend(&bytes[i..end]);
+                i = end;
+                continue;
+            }
             if (c == '"' || c == '\'' || c == '`') && (!markup_lang || in_tag) {
                 // Apostrophes in prose-like code are rare; treat ' as quote
                 // only when it looks like a char/string start. In
@@ -2154,7 +2278,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             s.push(c);
             i += 1;
         }
-        in_template = template_lang && quote == Some('`');
+        in_template = template_lang && (quote == Some('`') || !js_template.is_empty());
         if markup_lang {
             // An attribute value may span lines.
             markup_quote = quote;
@@ -2645,6 +2769,17 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                     i += 1;
                     continue;
                 }
+            }
+            if js_lang && c == '`' {
+                // Template literal verbatim (holes scanned as
+                // code, so nested templates do not end it early
+                // and expose their spaces to collapsing). An
+                // unterminated body runs to end of line.
+                let end = js_template_end(&chars, i + 1).unwrap_or(chars.len());
+                collapsed.extend(&chars[i..end]);
+                last_space = false;
+                i = end;
+                continue;
             }
             if markup_lang && c == '<' && !collapse_in_tag {
                 let name_start = if chars.get(i + 1) == Some(&'/') {
@@ -4538,6 +4673,21 @@ mod tests {
             pct_saved(total_orig, total_agg) > 40.0,
             "{}",
             format_benchmark(&rows)
+        );
+    }
+
+    #[test]
+    fn minify_js_template_holes_keep_nested_templates() {
+        // A nested template inside a `${...}` hole closed the
+        // outer template at its first backtick, so a `//` inside
+        // the hole truncated the line. Holes are now scanned as
+        // code (nested templates/strings/regexes/comments),
+        // single-line and with the hole spanning lines; escaped
+        // `\${`/`\`` stay literal and division still works.
+        let js = "const a = `url ${dict[`x // y`]}  end`; // drop\nconst b = `url ${dict[\n    `x // y`]}  end`; // drop\nconst c = `a ${fn(\"b // c\", /}/, {k: `n  o`})} d`; // drop\nconst d = `esc \\${not} \\` tick`; // drop\nconst e = total / count; // drop\n";
+        assert_eq!(
+            minify_code(js, "javascript"),
+            "const a = `url ${dict[`x // y`]}  end`;\nconst b = `url ${dict[\n    `x // y`]}  end`;\nconst c = `a ${fn(\"b // c\", /}/, {k: `n  o`})} d`;\nconst d = `esc \\${not} \\` tick`;\nconst e = total / count;\n"
         );
     }
 }

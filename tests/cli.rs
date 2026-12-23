@@ -1073,3 +1073,19 @@ fn code_keeps_fsharp_triple_interpolated_holes_verbatim() {
         "let a = $\"\"\"url {m[\"\"\"x // y\"\"\"]}  end\"\"\";\nlet b = $\"\"\"\n    url {m[\"\"\"x // y\"\"\"]}  end\n    \"\"\";\n"
     );
 }
+
+#[test]
+fn code_keeps_js_template_holes_verbatim() {
+    // A nested template inside a `${...}` hole must not close the
+    // outer template early and truncate at the // inside the
+    // hole (single-line and hole spanning lines).
+    let out = run(
+        &["code", "--lang", "javascript"],
+        b"const a = `url ${dict[`x // y`]} end`; // drop\nconst b = `url ${dict[\n    `x // y`]} end`; // drop\n",
+    );
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "const a = `url ${dict[`x // y`]} end`;\nconst b = `url ${dict[\n    `x // y`]} end`;\n"
+    );
+}
