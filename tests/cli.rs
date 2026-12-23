@@ -389,6 +389,44 @@ fn help_and_version_after_subcommand_do_not_read_stdin() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn copy_and_output_file_are_both_honoured() {
+    // `--copy -o file` used to copy and silently never write the file.
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join("clsaver-copy-out-test");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let clip = dir.join("clip.txt");
+    let pbcopy = dir.join("pbcopy");
+    std::fs::write(&pbcopy, format!("#!/bin/sh\ncat > {}\n", clip.display())).unwrap();
+    std::fs::set_permissions(&pbcopy, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out_path = dir.join("out.txt");
+    let path_env = format!(
+        "{}:{}",
+        dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_clsaver"))
+        .args(["compress", "--copy", "-o", out_path.to_str().unwrap()])
+        .env("PATH", path_env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn clsaver");
+    let _ = child.stdin.take().unwrap().write_all(b"hello   world\n");
+    let out = child.wait_with_output().expect("wait clsaver");
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(std::fs::read_to_string(&out_path).unwrap(), "hello world\n");
+    assert_eq!(std::fs::read_to_string(&clip).unwrap(), "hello world\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn utf8_bom_is_stripped_from_input() {
     // Windows editors / PowerShell write a UTF-8 BOM; it used to make

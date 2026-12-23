@@ -325,15 +325,20 @@ fn read_input(args: &[String]) -> String {
 }
 
 fn write_output(args: &[String], cfg: &Config, text: &str) {
+    // `--copy` (or config copy=true) plus `-o file` used to copy and
+    // silently never write the file, exiting 0. Honour both: copy if
+    // asked, write if asked, print only when neither delivered.
+    let mut delivered = false;
     if has_flag(args, "--copy") || cfg.copy {
         if clipboard_write(text) {
             eprintln!(
                 "clsaver: copied to clipboard (~{} tokens)",
                 estimate_tokens(text)
             );
-            return;
+            delivered = true;
+        } else {
+            eprintln!("clsaver: no clipboard tool found");
         }
-        eprintln!("clsaver: no clipboard tool found, printing instead");
     }
     if let Some(path) = flag_value(args, "-o") {
         if let Err(e) = fs::write(&path, text) {
@@ -341,7 +346,9 @@ fn write_output(args: &[String], cfg: &Config, text: &str) {
             exit(1);
         }
         eprintln!("clsaver: wrote {}", path);
-    } else {
+        delivered = true;
+    }
+    if !delivered {
         print!("{}", text);
         let _ = io::stdout().flush();
     }

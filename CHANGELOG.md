@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- `--copy` (or config `copy = true`) combined with `-o file` now does both; previously it copied to the clipboard and silently never wrote the file, exiting 0.
 - A leading UTF-8 BOM (written by Windows editors and PowerShell `Out-File`/`Set-Content`) is now stripped from file/stdin/clipboard input, `diff`, `watch`, `benchmark` and config files; previously `clsaver json` rejected BOM-prefixed JSON as invalid and the BOM leaked into compressed output.
 - `clsaver <command> --help`/`-h`/`--version`/`-V` now print help/version instead of being ignored (which made e.g. `clsaver compress --help` block reading stdin).
 - Piping output into a command that exits early (e.g. `clsaver compress big.txt | head`) no longer panics with "failed printing to stdout: Broken pipe"; on Unix the process now ends quietly via SIGPIPE like other CLIs.
