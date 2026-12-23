@@ -845,8 +845,9 @@ fn php_heredoc_label(bytes: &[char], i: usize) -> Option<String> {
 /// `$"..."`. Returns (kind, opener length, raw quote count, `$`
 /// count). Kind: 0 verbatim, 1 raw, 2 interpolated, 5 interpolated
 /// verbatim, 6 interpolated raw (one or more `$`s: that many
-/// braces open a hole, fewer are literal text).
-fn csharp_string_open(chars: &[char], i: usize) -> Option<(u8, usize, usize, usize)> {
+/// braces open a hole, fewer are literal text), 7 F# interpolated
+/// triple-quoted `$"""..."""` (single `$`, `{{`/`}}` literal).
+fn csharp_string_open(chars: &[char], i: usize, fsharp: bool) -> Option<(u8, usize, usize, usize)> {
     // Verbatim, optionally interpolated.
     if chars[i] == '@' && chars.get(i + 1) == Some(&'"') {
         return Some((0, 2, 0, 0));
@@ -865,7 +866,13 @@ fn csharp_string_open(chars: &[char], i: usize) -> Option<(u8, usize, usize, usi
     let dollars = j - i;
     let quotes = chars[j..].iter().take_while(|c| **c == '"').count();
     if quotes >= 3 {
-        let kind = if dollars > 0 { 6 } else { 1 };
+        let kind = if fsharp && dollars == 1 && quotes == 3 {
+            7
+        } else if dollars > 0 {
+            6
+        } else {
+            1
+        };
         return Some((kind, j - i + quotes, quotes, dollars));
     }
     // Interpolated regular string.
@@ -923,6 +930,7 @@ fn csharp_string_end(
         2 => csharp_interpolated_end(chars, start, false, fsharp),
         5 => csharp_interpolated_end(chars, start, true, fsharp),
         6 => csharp_raw_interpolated_end(chars, start, quotes, dollars, fsharp),
+        7 => fsharp_triple_interpolated_end(chars, start),
         _ => {
             let q = if kind == 4 { '\'' } else { '"' };
             while j < chars.len() {
@@ -953,7 +961,7 @@ fn csharp_hole_end(
     let mut depth = 0usize;
     let mut j = start;
     while j < chars.len() {
-        if let Some((kind, open_len, quotes, dollars)) = csharp_string_open(chars, j) {
+        if let Some((kind, open_len, quotes, dollars)) = csharp_string_open(chars, j, fsharp) {
             j = csharp_string_end(chars, j + open_len, kind, quotes, fsharp, dollars)?;
         } else if chars[j] == '"' {
             j = csharp_string_end(chars, j + 1, 3, 0, fsharp, 0)?;
@@ -1043,6 +1051,32 @@ fn csharp_raw_interpolated_end(
             } else {
                 j += run;
             }
+        } else {
+            j += 1;
+        }
+    }
+    None
+}
+
+/// End (exclusive) of an F# interpolated triple-quoted string
+/// `$"""..."""` whose text starts at `start`, or None if it
+/// does not close on this line. Text is verbatim (no escapes) and
+/// closes at the first `"""`; `{{`/`}}` are literal braces and
+/// a `{...}` hole is scanned as code, so a triple-quoted string
+/// inside a hole cannot close the outer body at its first `"""`
+/// — treating the body as plain text truncated the line at a
+/// `//` inside the hole.
+fn fsharp_triple_interpolated_end(chars: &[char], start: usize) -> Option<usize> {
+    let mut j = start;
+    while j < chars.len() {
+        if chars[j] == '"' && chars.get(j + 1) == Some(&'"') && chars.get(j + 2) == Some(&'"') {
+            return Some(j + 3);
+        } else if (chars[j] == '{' && chars.get(j + 1) == Some(&'{'))
+            || (chars[j] == '}' && chars.get(j + 1) == Some(&'}'))
+        {
+            j += 2;
+        } else if chars[j] == '{' {
+            j = csharp_hole_end(chars, j + 1, true, 1)?;
         } else {
             j += 1;
         }
@@ -1227,7 +1261,8 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     let mut in_verbatim = false;
     // Multi-line interpolated verbatim body; Some(fsharp).
     let mut in_interp_verbatim: Option<bool> = None;
-    let mut in_triple_fs = false;
+    // F# triple-quoted body; Some(interpolated `$"""..."""`).
+    let mut in_triple_fs: Option<bool> = None;
     // (quote count, `$` count) for a C# raw string body.
     let mut in_cs_raw: Option<(usize, usize)> = None;
     // (quote, escapes, interpolates `${...}` holes)
@@ -1296,7 +1331,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
         let started_in_quoted = in_quoted.is_some();
         let started_in_fs_string = in_verbatim
             || in_interp_verbatim.is_some()
-            || in_triple_fs
+            || in_triple_fs.is_some()
             || in_cs_raw.is_some()
             || in_text_block.is_some()
             || in_swift_raw.is_some()
@@ -1420,12 +1455,28 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 }
                 continue;
             }
-            if in_triple_fs {
-                // Triple-quoted string content verbatim until `"""`.
-                if c == '"' && next == Some('"') && bytes.get(i + 2) == Some(&'"') {
+            if let Some(interpolated) = in_triple_fs {
+                // Triple-quoted string content verbatim until
+                // `"""`. In an interpolated `$"""..."""`
+                // body a `{...}` hole is code (`{{`/`}}` literal):
+                // a nested triple-quoted string inside one must
+                // not close the body early, or a `//` inside the
+                // hole truncates the line. A hole that does not
+                // close on this line copies the rest of the line
+                // and stays in this state.
+                if interpolated
+                    && ((c == '{' && next == Some('{')) || (c == '}' && next == Some('}')))
+                {
+                    s.extend(&bytes[i..i + 2]);
+                    i += 2;
+                } else if interpolated && c == '{' {
+                    let end = csharp_hole_end(&bytes, i + 1, true, 1).unwrap_or(bytes.len());
+                    s.extend(&bytes[i..end]);
+                    i = end;
+                } else if c == '"' && next == Some('"') && bytes.get(i + 2) == Some(&'"') {
                     s.extend(&bytes[i..i + 3]);
                     i += 3;
-                    in_triple_fs = false;
+                    in_triple_fs = None;
                 } else {
                     s.push(c);
                     i += 1;
@@ -1708,6 +1759,18 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                             continue;
                         }
                     }
+                    if triple_open && c == '$' {
+                        // Interpolated triple closing on this line:
+                        // copy whole so a hole containing a nested
+                        // triple-quoted string is not cut at a `//`
+                        // inside the hole; a multi-line body uses
+                        // the state branch.
+                        if let Some(end) = csharp_string_end(&bytes, i + open_len, 7, 3, true, 1) {
+                            s.extend(&bytes[i..end]);
+                            i = end;
+                            continue;
+                        }
+                    }
                     s.extend(&bytes[i..i + open_len]);
                     i += open_len;
                     if verbatim_open && open_len == 3 {
@@ -1715,7 +1778,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                     } else if verbatim_open {
                         in_verbatim = true;
                     } else {
-                        in_triple_fs = true;
+                        in_triple_fs = Some(c == '$');
                     }
                     continue;
                 }
@@ -1848,7 +1911,9 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 }
             }
             if csharp_lang {
-                if let Some((kind, open_len, quotes, dollars)) = csharp_string_open(&bytes, i) {
+                if let Some((kind, open_len, quotes, dollars)) =
+                    csharp_string_open(&bytes, i, false)
+                {
                     if kind == 2 || kind == 5 {
                         // Interpolated (verbatim or not): copy
                         // whole if it closes on this line so holes
@@ -2112,7 +2177,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 || in_quoted.is_some()
                 || in_verbatim
                 || in_interp_verbatim.is_some()
-                || in_triple_fs
+                || in_triple_fs.is_some()
                 || in_cs_raw.is_some()
                 || in_text_block.is_some()
                 || in_swift_raw.is_some()
@@ -2131,7 +2196,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             || in_quoted.is_some()
             || in_verbatim
             || in_interp_verbatim.is_some()
-            || in_triple_fs
+            || in_triple_fs.is_some()
             || in_cs_raw.is_some()
             || in_text_block.is_some()
             || in_swift_raw.is_some()
@@ -2425,7 +2490,9 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 // line: spaces inside are content. An unterminated
                 // verbatim/raw body runs to end of line (its state
                 // carries over in the main pass).
-                if let Some((kind, open_len, quotes, dollars)) = csharp_string_open(&chars, i) {
+                if let Some((kind, open_len, quotes, dollars)) =
+                    csharp_string_open(&chars, i, false)
+                {
                     let end = csharp_string_end(&chars, i + open_len, kind, quotes, false, dollars)
                         .unwrap_or(chars.len());
                     collapsed.extend(&chars[i..end]);
@@ -2477,6 +2544,13 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                                 end += 1;
                             }
                         }
+                    } else if triple_open && c == '$' {
+                        // Interpolated triple: holes are code, a
+                        // nested triple-quoted string inside one
+                        // must not end the body (and its spaces)
+                        // early.
+                        end = csharp_string_end(&chars, i + open_len, 7, 3, true, 1)
+                            .unwrap_or(chars.len());
                     } else {
                         while end < chars.len()
                             && !(chars[end] == '"'
@@ -2612,7 +2686,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             || in_quoted.is_some()
             || in_verbatim
             || in_interp_verbatim.is_some()
-            || in_triple_fs
+            || in_triple_fs.is_some()
             || in_cs_raw.is_some()
             || in_text_block.is_some()
             || in_swift_raw.is_some()
@@ -4246,6 +4320,21 @@ mod tests {
         assert_eq!(
             minify_code(cs, "csharp"),
             "var a = $\"\"\"url {dict[\"\"\"x // y\"\"\"]}  end\"\"\";\nvar b = $$\"\"\"url {{dict[\"\"\"x // y\"\"\"]}} {literal}  end\"\"\";\nvar c = $\"\"\"\n    url {dict[\"\"\"x // y\"\"\"]}  end\n    \"\"\";\nvar d = \"\"\"plain {not hole}  x\"\"\";\n"
+        );
+    }
+
+    #[test]
+    fn minify_fsharp_triple_interpolated_holes_keep_nested_triples() {
+        // An interpolated triple-quoted body was treated as plain
+        // text, so a triple-quoted string inside a hole closed
+        // the outer body at its first `"""` and a `//` inside
+        // the hole truncated the line. Holes are now scanned as
+        // code (`{{`/`}}` literal), single-line and multi-line;
+        // plain triple-quoted strings stay literal.
+        let fs = "let a = $\"\"\"url {m[\"\"\"x // y\"\"\"]}  end {{lit}} \"\"\"; // drop\nlet b = $\"\"\"\n    url {m[\"\"\"x // y\"\"\"]}  end\n    \"\"\"; // drop\nlet c = \"\"\"plain {not hole}  x\"\"\"; // drop\n";
+        assert_eq!(
+            minify_code(fs, "fsharp"),
+            "let a = $\"\"\"url {m[\"\"\"x // y\"\"\"]}  end {{lit}} \"\"\";\nlet b = $\"\"\"\n    url {m[\"\"\"x // y\"\"\"]}  end\n    \"\"\";\nlet c = \"\"\"plain {not hole}  x\"\"\";\n"
         );
     }
 

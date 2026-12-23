@@ -1053,3 +1053,23 @@ fn code_keeps_csharp_raw_interpolated_holes_verbatim() {
         "var a = $\"\"\"url {dict[\"\"\"x // y\"\"\"]}  end\"\"\";\nvar b = $$\"\"\"url {{dict[\"\"\"x // y\"\"\"]}}  end\"\"\";\nvar c = $\"\"\"\n    url {dict[\"\"\"x // y\"\"\"]}  end\n    \"\"\";\n"
     );
 }
+
+#[test]
+fn code_keeps_fsharp_triple_interpolated_holes_verbatim() {
+    // .fs infers fsharp: a triple-quoted string inside a
+    // $"""...""" hole must not close the outer body early and
+    // truncate at the // inside the hole (single/multi-line).
+    let path = std::env::temp_dir().join("clsaver-fsharp-triple-interp-test.fs");
+    std::fs::write(
+        &path,
+        "let a = $\"\"\"url {m[\"\"\"x // y\"\"\"]}  end\"\"\"; // drop\nlet b = $\"\"\"\n    url {m[\"\"\"x // y\"\"\"]}  end\n    \"\"\"; // drop\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "let a = $\"\"\"url {m[\"\"\"x // y\"\"\"]}  end\"\"\";\nlet b = $\"\"\"\n    url {m[\"\"\"x // y\"\"\"]}  end\n    \"\"\";\n"
+    );
+}
