@@ -406,9 +406,11 @@ pub fn summarize_prep(text: &str) -> String {
 
 /// Split text into chunks of at most `max_tokens` estimated tokens,
 /// preferring paragraph/line boundaries. Oversized single lines are
-/// hard-split so no chunk exceeds the budget by much.
+/// split at word boundaries (a single oversized word is hard-split),
+/// so no chunk exceeds the budget. The requested budget is honoured
+/// as given — there is no silent minimum chunk size.
 pub fn chunk_text(text: &str, max_tokens: usize) -> Vec<String> {
-    let max_tokens = max_tokens.max(50);
+    let max_tokens = max_tokens.max(1);
     let mut chunks: Vec<String> = Vec::new();
     let mut current = String::new();
 
@@ -420,22 +422,49 @@ pub fn chunk_text(text: &str, max_tokens: usize) -> Vec<String> {
     };
 
     for line in text.lines() {
-        // Hard-split very long lines.
+        // Split very long lines at word boundaries so each piece fits
+        // the budget under the same estimator used to report it.
         let mut pieces: Vec<String> = Vec::new();
         if estimate_tokens(line) > max_tokens {
-            let max_chars = max_tokens * 4;
-            let mut rest = line;
-            while rest.chars().count() > max_chars {
-                let cut = rest
-                    .char_indices()
-                    .nth(max_chars)
-                    .map(|(i, _)| i)
-                    .unwrap_or(rest.len());
-                pieces.push(rest[..cut].to_string());
-                rest = &rest[cut..];
+            let mut piece = String::new();
+            for word in line.split_whitespace() {
+                // A 1-token budget is below the estimator's minimum
+                // for any word, so keep words whole there instead of
+                // shredding them into pieces that still estimate >1.
+                if estimate_tokens(word) > max_tokens && max_tokens >= 2 {
+                    if !piece.is_empty() {
+                        pieces.push(std::mem::take(&mut piece));
+                    }
+                    let max_chars = (max_tokens * 4).max(1);
+                    let mut rest = word;
+                    while rest.chars().count() > max_chars {
+                        let cut = rest
+                            .char_indices()
+                            .nth(max_chars)
+                            .map(|(i, _)| i)
+                            .unwrap_or(rest.len());
+                        pieces.push(rest[..cut].to_string());
+                        rest = &rest[cut..];
+                    }
+                    if !rest.is_empty() {
+                        piece = rest.to_string();
+                    }
+                    continue;
+                }
+                let candidate = if piece.is_empty() {
+                    word.to_string()
+                } else {
+                    format!("{} {}", piece, word)
+                };
+                if estimate_tokens(&candidate) > max_tokens && !piece.is_empty() {
+                    pieces.push(std::mem::take(&mut piece));
+                    piece = word.to_string();
+                } else {
+                    piece = candidate;
+                }
             }
-            if !rest.is_empty() {
-                pieces.push(rest.to_string());
+            if !piece.is_empty() {
+                pieces.push(piece);
             }
         } else {
             pieces.push(line.to_string());
@@ -641,7 +670,24 @@ mod tests {
         let chunks = chunk_text(&text, 200);
         assert!(chunks.len() > 1);
         for chunk in &chunks {
-            assert!(estimate_tokens(chunk) <= 260, "chunk too big");
+            assert!(estimate_tokens(chunk) <= 200, "chunk too big");
+        }
+    }
+
+    #[test]
+    fn chunk_honours_small_budget() {
+        // Regression: budgets under 50 used to be silently raised to
+        // 50, so `--max-tokens 10` reported "at most ~10" while
+        // emitting one much larger chunk.
+        let text = "hello world this is a long sentence with many words here";
+        let chunks = chunk_text(text, 10);
+        assert!(chunks.len() > 1, "chunks: {chunks:?}");
+        for chunk in &chunks {
+            assert!(estimate_tokens(chunk) <= 10, "chunk too big: {chunk}");
+        }
+        let joined = chunks.join(" ");
+        for word in text.split_whitespace() {
+            assert!(joined.contains(word), "lost word {word}");
         }
     }
 

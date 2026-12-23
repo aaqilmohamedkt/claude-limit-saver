@@ -323,3 +323,23 @@ fn watch_missing_file_fails_loudly_instead_of_hanging() {
     );
     assert_eq!(String::from_utf8_lossy(&out.stdout), "hello watch\n");
 }
+
+#[test]
+fn chunk_small_max_tokens_is_honoured() {
+    let out = run(
+        &["chunk", "--max-tokens", "10"],
+        b"hello world this is a long sentence with many words here\n",
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("--- CHUNK 2/"), "{stdout}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("at most ~10 tokens"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}

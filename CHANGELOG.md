@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- `chunk --max-tokens N` now honours small budgets instead of silently raising anything under 50 to 50 (while still reporting the requested number); oversized lines split at word boundaries so each chunk fits the stated budget.
 - `watch` on a missing/unreadable file now exits non-zero with the error on stderr instead of hanging forever with no output. A file deleted mid-watch still waits for it to return.
 - Invalid config values (`mode`/`model` typos, `max_tokens = 0`, bad `copy`) and a missing explicit `--config` file now exit non-zero with the error on stderr instead of being silently ignored and running with defaults.
 - Extra positional arguments (e.g. `compress a.txt b.txt`, which used to silently drop `b.txt`) and a file combined with `--clipboard` now exit non-zero with the error on stderr.
