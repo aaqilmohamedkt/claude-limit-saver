@@ -222,12 +222,19 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             | "rb"
             | "sh"
             | "bash"
+            | "zsh"
+            | "fish"
             | "shell"
             | "yaml"
             | "yml"
             | "toml"
             | "perl"
             | "r"
+            | "elixir"
+            | "julia"
+            | "powershell"
+            | "make"
+            | "dockerfile"
     );
     let mut out_lines: Vec<String> = Vec::new();
     let mut in_block_comment = false;

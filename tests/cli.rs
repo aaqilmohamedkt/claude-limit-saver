@@ -593,3 +593,26 @@ fn flags_for_other_commands_fail_loudly() {
     let out = run(&["chunk", "--max-tokens", "10"], b"hello world\n");
     assert!(out.status.success());
 }
+
+#[test]
+fn code_infers_language_from_extension_and_shebang() {
+    // `clsaver code script.py` used to treat Python as C-like, keep
+    // every `#` comment and report 0 saved unless --lang was passed.
+    let path = std::env::temp_dir().join("clsaver-lang-infer-test.py");
+    std::fs::write(&path, "# comment\nx = 1\n\n# another\nprint(x)\n").unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "x = 1\nprint(x)\n");
+    // Explicit --lang still wins over the extension.
+    let out = run(&["code", path.to_str().unwrap(), "--lang", "rust"], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("# comment"));
+    // Stdin with a shebang infers too; the shebang line itself is kept.
+    let out = run(&["code"], b"#!/usr/bin/env python3\n# comment\nx = 1\n");
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "#!/usr/bin/env python3\nx = 1\n"
+    );
+}

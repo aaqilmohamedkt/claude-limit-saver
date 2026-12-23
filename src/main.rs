@@ -427,6 +427,75 @@ fn report_savings(label: &str, before: &str, after: &str) {
     );
 }
 
+/// Language for `code`: explicit `--lang` wins; otherwise infer from
+/// the file name/extension, then from a shebang. Without this,
+/// `clsaver code script.py` treated Python as C-like, kept every `#`
+/// comment, and reported 0 saved unless the user knew to pass
+/// `--lang python`.
+fn lang_of(args: &[String], text: &str) -> String {
+    if let Some(lang) = flag_value(args, "--lang") {
+        return lang;
+    }
+    if let Some(path) = positionals(args).first().filter(|p| p.as_str() != "-") {
+        let name = Path::new(path)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        let by_name = match name.as_str() {
+            "dockerfile" => Some("dockerfile"),
+            "makefile" | "gnumakefile" => Some("make"),
+            _ => None,
+        };
+        let ext = name.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
+        let by_ext = match ext {
+            "py" | "pyi" => Some("python"),
+            "rb" => Some("ruby"),
+            "sh" | "bash" | "zsh" | "fish" => Some("sh"),
+            "yaml" | "yml" => Some("yaml"),
+            "toml" => Some("toml"),
+            "pl" | "pm" => Some("perl"),
+            "r" => Some("r"),
+            "ex" | "exs" => Some("elixir"),
+            "jl" => Some("julia"),
+            "ps1" | "psm1" => Some("powershell"),
+            "mk" => Some("make"),
+            "rs" => Some("rust"),
+            "js" | "mjs" | "cjs" | "jsx" => Some("javascript"),
+            "ts" | "tsx" => Some("typescript"),
+            "go" => Some("go"),
+            "java" => Some("java"),
+            "c" | "h" => Some("c"),
+            "cpp" | "cc" | "cxx" | "hpp" => Some("cpp"),
+            "cs" => Some("csharp"),
+            "php" => Some("php"),
+            "swift" => Some("swift"),
+            "kt" | "kts" => Some("kotlin"),
+            "scala" => Some("scala"),
+            "dart" => Some("dart"),
+            _ => None,
+        };
+        if let Some(lang) = by_name.or(by_ext) {
+            return lang.to_string();
+        }
+    }
+    if let Some(shebang) = text.lines().next().filter(|l| l.starts_with("#!")) {
+        for (needle, lang) in [
+            ("python", "python"),
+            ("ruby", "ruby"),
+            ("perl", "perl"),
+            ("node", "javascript"),
+            ("bash", "sh"),
+            ("zsh", "sh"),
+            ("/sh", "sh"),
+        ] {
+            if shebang.contains(needle) {
+                return lang.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
 fn budget_command(args: &[String], cfg: &Config) {
     let path =
         flag_value(args, "--file").unwrap_or_else(|| ".claude-limit-saver-budget.txt".to_string());
@@ -638,7 +707,7 @@ fn main() {
         }
         "code" => {
             let text = read_input(&rest);
-            let lang = flag_value(&rest, "--lang").unwrap_or_default();
+            let lang = lang_of(&rest, &text);
             // Accept fenced input too.
             let inner = if text.trim_start().starts_with("```") {
                 compress_with_mode(&text, Mode::Aggressive)

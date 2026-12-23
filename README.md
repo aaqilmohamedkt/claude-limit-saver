@@ -94,7 +94,7 @@ rewrites fenced code blocks.
 | Command | What it does |
 |---|---|
 | `clsaver compress [--mode safe\|aggressive] [--auto]` | Safe: whitespace/dedup/verbose phrases, code untouched. Aggressive: + filler stripping and code minification. `--auto` detects JSON/logs. |
-| `clsaver code [--lang python]` | Code-aware minification: comments/blank lines removed, strings and indentation preserved. |
+| `clsaver code [file] [--lang python]` | Code-aware minification: comments/blank lines removed, strings and indentation preserved. Language is inferred from the file extension or shebang; `--lang` overrides. |
 | `clsaver logs` | Log/error deduplication: timestamps/ids normalized, repeats collapse to `[xN]`, stack traces trimmed. |
 | `clsaver json [--mode aggressive]` | JSON compaction; aggressive drops null/empty and truncates long strings/arrays with markers. |
 | `clsaver diff old new` | Diff-only context: send changed lines, not the whole file again. |
