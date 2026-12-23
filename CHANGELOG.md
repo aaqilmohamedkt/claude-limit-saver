@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- `clsaver code` now keeps CSS/SCSS/Less `url(...)` contents verbatim: an unquoted `url(http://…)` was mistaken for a `//` comment and truncated, corrupting the stylesheet. Plain CSS no longer treats `//` as a comment (SCSS/Less still strip real `//` comments), `calc()` division is not read as a regex literal, and `.css`/`.scss`/`.less` files infer their language from the extension.
 - `clsaver code` now keeps Rust raw strings (`r"…"`, `r#"…"#`, `br##"…"##`, `cr#"…"#`) verbatim, including multi-line ones: a `//` after an odd quote inside a raw string was mistaken for a comment and truncated the line, and blank lines / space runs inside multi-line raw strings were dropped or collapsed, corrupting the string. Rust lifetimes (`&'a str`) are no longer read as char-literal starts, so comments after them are stripped again; real comments after a raw string still go.
 - `clsaver code` no longer glues tokens together when removing a block comment: `int/**/count` used to become `intcount` (and `a-/*c*/-b` became `a--b`), corrupting the code. A separating space is left where the comment was.
 - `clsaver code` now keeps multi-line JavaScript/TypeScript template literals and Go raw strings verbatim: a `//` line, blank lines and space runs inside a template were previously treated as comment/blank code and dropped or collapsed, corrupting the string. Real comments after the closing backtick are still stripped.

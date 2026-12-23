@@ -472,6 +472,9 @@ fn lang_of(args: &[String], text: &str) -> String {
             "kt" | "kts" => Some("kotlin"),
             "scala" => Some("scala"),
             "dart" => Some("dart"),
+            "css" => Some("css"),
+            "scss" => Some("scss"),
+            "less" => Some("less"),
             _ => None,
         };
         if let Some(lang) = by_name.or(by_ext) {

@@ -683,3 +683,31 @@ fn code_keeps_rust_raw_strings_verbatim() {
         "let s = r#\"say \"hi // not a comment\"#;\nfn f<'a>(x: &'a str) -> &'a str { x }\n"
     );
 }
+
+#[test]
+fn code_keeps_css_urls_verbatim() {
+    // url(http://…) used to truncate at the `//`; a .css file must
+    // also infer the css language without --lang.
+    let path = std::env::temp_dir().join("clsaver-css-url-test.css");
+    std::fs::write(
+        &path,
+        ".a { background: url(http://example.com/x.png); } /* hi */\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        ".a { background: url(http://example.com/x.png); }\n"
+    );
+    let out = run(
+        &["code", "--lang", "scss"],
+        b"$x: url(//cdn.example.com/y.png); // real\n",
+    );
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "$x: url(//cdn.example.com/y.png);\n"
+    );
+}

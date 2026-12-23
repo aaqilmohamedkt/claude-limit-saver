@@ -379,11 +379,56 @@ fn rust_lifetime(chars: &[char], i: usize) -> bool {
     chars.get(j) != Some(&'\'')
 }
 
+/// End index (exclusive) of a CSS `url(...)` starting at `i`, or
+/// `None` if `i` does not start one. Unquoted URLs are not strings,
+/// so `url(http://…)` used to be truncated at the `//` as if it
+/// were a comment. Scans quote- and escape-aware with paren depth
+/// (data URIs may contain parentheses); an unterminated `url(`
+/// keeps the rest of the line rather than truncating it.
+fn css_url_end(chars: &[char], i: usize, prev: Option<char>) -> Option<usize> {
+    if prev.is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '-') {
+        return None;
+    }
+    let name: String = chars.get(i..i + 4)?.iter().collect();
+    if !name.eq_ignore_ascii_case("url(") {
+        return None;
+    }
+    let mut depth = 1usize;
+    let mut quote: Option<char> = None;
+    let mut j = i + 4;
+    while j < chars.len() {
+        let c = chars[j];
+        if let Some(q) = quote {
+            if c == '\\' {
+                j += 1;
+            } else if c == q {
+                quote = None;
+            }
+        } else {
+            match c {
+                '\\' => j += 1,
+                '"' | '\'' => quote = Some(c),
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(j + 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+        j += 1;
+    }
+    Some(chars.len())
+}
+
 /// Code-aware minification preserving semantics: strips comments
-/// (string-aware for //, /* */ and trailing #; JS regex literals
-/// and Rust raw strings kept verbatim), blank lines and trailing
-/// space, collapses runs of spaces outside strings. Indentation
-/// is kept (Python-safe). Never joins lines, never renames anything.
+/// (string-aware for //, /* */ and trailing #; JS regex literals,
+/// Rust raw strings and CSS `url(...)` kept verbatim), blank lines
+/// and trailing space, collapses runs of spaces outside strings.
+/// Indentation is kept (Python-safe). Never joins lines, never
+/// renames anything.
 pub fn minify_code(code: &str, lang: &str) -> String {
     let hash_lang = matches!(
         lang.to_ascii_lowercase().as_str(),
@@ -423,6 +468,11 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     // Rust raw strings span lines and may contain quotes, `//`,
     // blank lines and space runs: all content, never comments.
     let rust_lang = matches!(lang_lower.as_str(), "rust" | "rs");
+    // CSS/SCSS/Less: `url(...)` contents are data. Plain CSS has no
+    // `//` comments at all (SCSS/Less do), and none of them have
+    // regex literals, so a `/` there is division (e.g. `calc()`).
+    let css_lang = matches!(lang_lower.as_str(), "css" | "scss" | "less");
+    let plain_css = lang_lower == "css";
     let mut out_lines: Vec<String> = Vec::new();
     let mut in_block_comment = false;
     let mut in_triple_quote: Option<char> = None;
@@ -526,6 +576,13 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                     continue;
                 }
             }
+            if css_lang {
+                if let Some(end) = css_url_end(&bytes, i, s.chars().last()) {
+                    s.extend(&bytes[i..end]);
+                    i = end;
+                    continue;
+                }
+            }
             if c == '"' || c == '\'' || c == '`' {
                 // Apostrophes in prose-like code are rare; treat ' as quote
                 // only when it looks like a char/string start.
@@ -534,7 +591,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 i += 1;
                 continue;
             }
-            if c == '/' && next == Some('/') {
+            if c == '/' && next == Some('/') && !plain_css {
                 break;
             }
             if c == '/' && next == Some('*') {
@@ -550,7 +607,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 i += 2;
                 continue;
             }
-            if c == '/' && regex_can_start(&s) {
+            if c == '/' && !css_lang && regex_can_start(&s) {
                 // Regex literal: copy verbatim so a `//` or quote
                 // inside it is not mistaken for comment/string.
                 let end = regex_end(&bytes, i);
@@ -619,7 +676,17 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 i += 1;
                 continue;
             }
-            if c == '/' && regex_can_start(&collapsed) {
+            if css_lang {
+                if let Some(end) = css_url_end(&chars, i, collapsed.chars().last()) {
+                    // URL contents verbatim: spaces in a data URI
+                    // are data, not formatting to collapse.
+                    collapsed.extend(&chars[i..end]);
+                    last_space = false;
+                    i = end;
+                    continue;
+                }
+            }
+            if c == '/' && !css_lang && regex_can_start(&collapsed) {
                 // Regex literal verbatim: its spaces are pattern.
                 let end = regex_end(&chars, i);
                 collapsed.extend(&chars[i..end]);
@@ -1992,6 +2059,26 @@ mod tests {
         assert_eq!(
             minify_code(code, "rust"),
             "let s = r#\"say \"hi  // not a comment\"#;\nlet m = r#\"\nmulti // line\n\n  spaced   out\n\"#;\nlet b = br##\"bytes \"# still string\"##;\nfn f<'a>(x: &'a str) -> &'a str { x }\nlet c = '/'; let d = 2;\nlet r#fn = 1;\n"
+        );
+    }
+
+    #[test]
+    fn minify_css_url_is_not_a_comment() {
+        // Unquoted url(...) is not a string, so the `//` in
+        // url(http://…) used to truncate the line, corrupting the
+        // stylesheet. Plain CSS has no `//` comments; SCSS does,
+        // and real ones there must still go. `calc()` division is
+        // not a regex literal either.
+        let css = ".a { background: url(http://example.com/x.png); color: red; } /* hi */\n.b { background: url(//cdn.example.com/y.png); }\n.c { width: calc(100% / 3); background: URL(data:image/svg+xml;utf8,<svg>  a</svg>); }\n.d { background: url(\"a)b//c.png\"); }\n";
+        assert_eq!(
+            minify_code(css, "css"),
+            ".a { background: url(http://example.com/x.png); color: red; }\n.b { background: url(//cdn.example.com/y.png); }\n.c { width: calc(100% / 3); background: URL(data:image/svg+xml;utf8,<svg>  a</svg>); }\n.d { background: url(\"a)b//c.png\"); }\n"
+        );
+        let scss =
+            "$x: url(http://a.test/b.png); // real\n// full line\n.a { width: (100% / 3); }\n";
+        assert_eq!(
+            minify_code(scss, "scss"),
+            "$x: url(http://a.test/b.png);\n.a { width: (100% / 3); }\n"
         );
     }
 
