@@ -394,6 +394,65 @@ fn swift_raw_close_len(chars: &[char], i: usize, hashes: usize, multiline: bool)
     }
 }
 
+/// If a Swift extended-delimiter regex literal (`#/…/#`,
+/// `##/…/##`) opens at `i`, return (hash count, index just past
+/// the opening slash). Inside, unescaped `/` and `//` are
+/// pattern, spaces are significant, and only `/` plus the same
+/// number of `#` closes it; the body may span lines. `#if`,
+/// `#"…"#` etc. have no slash after the hashes, so never match.
+fn swift_regex_open(chars: &[char], i: usize) -> Option<(usize, usize)> {
+    if chars[i] != '#' {
+        return None;
+    }
+    let mut j = i;
+    while chars.get(j) == Some(&'#') {
+        j += 1;
+    }
+    if chars.get(j) == Some(&'/') {
+        Some((j - i, j + 1))
+    } else {
+        None
+    }
+}
+
+/// Length of the Swift extended-regex closing delimiter at `i`
+/// (slash plus `hashes` hashes), if one starts there.
+fn swift_regex_close_len(chars: &[char], i: usize, hashes: usize) -> Option<usize> {
+    if chars[i] == '/' && (0..hashes).all(|k| chars.get(i + 1 + k) == Some(&'#')) {
+        Some(1 + hashes)
+    } else {
+        None
+    }
+}
+
+/// End index (exclusive) of a bare Swift regex literal `/…/`
+/// starting at `start`, or `None` if it does not close on this
+/// line (then the slash is division). Unlike JS there are no
+/// flag letters to consume after the closing slash.
+fn swift_bare_regex_end(chars: &[char], start: usize) -> Option<usize> {
+    let mut i = start + 1;
+    let mut in_class = false;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => i += 1,
+            '[' => {
+                in_class = true;
+                if chars.get(i + 1) == Some(&'^') {
+                    i += 1;
+                }
+                if chars.get(i + 1) == Some(&']') {
+                    i += 1;
+                }
+            }
+            ']' => in_class = false,
+            '/' if !in_class => return Some(i + 1),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Is the `'` at `i` a Rust lifetime/label (`'a`, `'static`,
 /// `'outer:`) rather than a char literal (`'a'`, `'\n'`)? A
 /// lifetime is an identifier not followed by a closing quote;
@@ -774,6 +833,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     let mut in_cs_raw: Option<usize> = None;
     let mut in_text_block: Option<(char, bool)> = None;
     let mut in_swift_raw: Option<(usize, bool)> = None;
+    let mut in_swift_regex: Option<usize> = None;
     let mut in_pragma = false;
     let mut out_lines: Vec<String> = Vec::new();
     let mut block_depth = 0usize;
@@ -838,7 +898,8 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             || in_triple_fs
             || in_cs_raw.is_some()
             || in_text_block.is_some()
-            || in_swift_raw.is_some();
+            || in_swift_raw.is_some()
+            || in_swift_regex.is_some();
         let line_start_in_tag = in_tag;
         let line_start_markup_quote = markup_quote;
         let bytes: Vec<char> = if started_in_template
@@ -989,6 +1050,28 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                     s.extend(&bytes[i..i + len]);
                     i += len;
                     in_swift_raw = None;
+                } else {
+                    s.push(c);
+                    i += 1;
+                }
+                continue;
+            }
+            if let Some(hashes) = in_swift_regex {
+                // Extended-regex content verbatim until the
+                // matching slash+hashes; a bare `/` or `//`
+                // inside is pattern, and `\/#` is escaped.
+                if c == '\\' {
+                    s.push(c);
+                    if let Some(n) = next {
+                        s.push(n);
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                } else if let Some(len) = swift_regex_close_len(&bytes, i, hashes) {
+                    s.extend(&bytes[i..i + len]);
+                    i += len;
+                    in_swift_regex = None;
                 } else {
                     s.push(c);
                     i += 1;
@@ -1172,6 +1255,12 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                     s.extend(&bytes[i..content_start]);
                     i = content_start;
                     in_swift_raw = Some((hashes, multiline));
+                    continue;
+                }
+                if let Some((hashes, content_start)) = swift_regex_open(&bytes, i) {
+                    s.extend(&bytes[i..content_start]);
+                    i = content_start;
+                    in_swift_regex = Some(hashes);
                     continue;
                 }
             }
@@ -1410,15 +1499,23 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 && !markup_lang
                 && !paren_comment_lang
                 && !csharp_lang
-                && !text_block_lang
+                && (!text_block_lang || swift_lang)
                 && regex_can_start(&s)
             {
                 // Regex literal: copy verbatim so a `//` or quote
                 // inside it is not mistaken for comment/string.
-                let end = regex_end(&bytes, i);
-                s.extend(&bytes[i..end]);
-                i = end;
-                continue;
+                // Swift bare regexes have no flags and must close
+                // on the line; otherwise the slash is division.
+                let end = if swift_lang {
+                    swift_bare_regex_end(&bytes, i)
+                } else {
+                    Some(regex_end(&bytes, i))
+                };
+                if let Some(end) = end {
+                    s.extend(&bytes[i..end]);
+                    i = end;
+                    continue;
+                }
             }
             s.push(c);
             i += 1;
@@ -1449,6 +1546,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 || in_cs_raw.is_some()
                 || in_text_block.is_some()
                 || in_swift_raw.is_some()
+                || in_swift_regex.is_some()
             {
                 out_lines.push(s);
             } else {
@@ -1466,6 +1564,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             || in_cs_raw.is_some()
             || in_text_block.is_some()
             || in_swift_raw.is_some()
+            || in_swift_regex.is_some()
         {
             s.clone()
         } else {
@@ -1623,6 +1722,27 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                     i = end;
                     continue;
                 }
+                // Swift extended regex on this line: spaces and
+                // `//` inside are pattern. An unterminated body
+                // runs to end of line (state carries over).
+                if let Some((hashes, content_start)) = swift_regex_open(&chars, i) {
+                    let mut end = content_start;
+                    while end < chars.len() {
+                        if chars[end] == '\\' {
+                            end += 2;
+                        } else if let Some(len) = swift_regex_close_len(&chars, end, hashes) {
+                            end += len;
+                            break;
+                        } else {
+                            end += 1;
+                        }
+                    }
+                    let end = end.min(chars.len());
+                    collapsed.extend(&chars[i..end]);
+                    last_space = false;
+                    i = end;
+                    continue;
+                }
             }
             if text_block_lang {
                 // Text block on this line: spaces inside are
@@ -1770,15 +1890,21 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 && !markup_lang
                 && !paren_comment_lang
                 && !csharp_lang
-                && !text_block_lang
+                && (!text_block_lang || swift_lang)
                 && regex_can_start(&collapsed)
             {
                 // Regex literal verbatim: its spaces are pattern.
-                let end = regex_end(&chars, i);
-                collapsed.extend(&chars[i..end]);
-                last_space = false;
-                i = end;
-                continue;
+                let end = if swift_lang {
+                    swift_bare_regex_end(&chars, i)
+                } else {
+                    Some(regex_end(&chars, i))
+                };
+                if let Some(end) = end {
+                    collapsed.extend(&chars[i..end]);
+                    last_space = false;
+                    i = end;
+                    continue;
+                }
             }
             if rust_lang {
                 if let Some((hashes, content_start)) =
@@ -1840,6 +1966,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             || in_cs_raw.is_some()
             || in_text_block.is_some()
             || in_swift_raw.is_some()
+            || in_swift_regex.is_some()
         {
             out_lines.push(format!("{}{}", indent, collapsed));
         } else {
@@ -3323,6 +3450,20 @@ mod tests {
         assert_eq!(
             minify_code(swift, "swift"),
             "let a = #\"keep  double   spaces \" and // tail\"#\nlet b = ##\"path \\# still \"# raw\"##\nlet c = #\"\"\"\nbody \"\"\" not close\n  spaced   out\n\n\"\"\"#\nlet d = 1\n"
+        );
+    }
+
+    #[test]
+    fn minify_swift_regex_literals_kept_verbatim() {
+        // Swift extended regexes (#/.../#) were minified as
+        // code: the `//` in a URL pattern truncated the line
+        // and significant space runs collapsed. Bare /.../ kept
+        // its body but spaces collapsed too. Division and real
+        // comments still work.
+        let swift = "// header\nlet r = #/https?://[^  ]+/# // real\nlet s = ##/a  b /# still pattern/##\nlet t = /x[  ]y\\/z/ // real\nlet u = a / b / c // divide\nlet v = #/\n  multi   line\n/#\nlet w = 1\n";
+        assert_eq!(
+            minify_code(swift, "swift"),
+            "let r = #/https?://[^  ]+/#\nlet s = ##/a  b /# still pattern/##\nlet t = /x[  ]y\\/z/\nlet u = a / b / c\nlet v = #/\n  multi   line\n/#\nlet w = 1\n"
         );
     }
 

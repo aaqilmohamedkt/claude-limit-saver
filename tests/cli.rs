@@ -894,3 +894,22 @@ fn code_keeps_swift_raw_strings_verbatim() {
         "let a = #\"keep  spaces \" and // tail\"#\nlet c = #\"\"\"\nbody \"\"\" not close\n  spaced   out\n\"\"\"#\n"
     );
 }
+
+#[test]
+fn code_keeps_swift_regex_literals_verbatim() {
+    // .swift infers swift: extended/bare regex bodies stay
+    // verbatim (// and space runs are pattern), real comments go.
+    let path = std::env::temp_dir().join("clsaver-swift-regex-test.swift");
+    std::fs::write(
+        &path,
+        "let r = #/https?://[^  ]+/# // real\nlet t = /x[  ]y/ // real\nlet u = a / b // divide\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "let r = #/https?://[^  ]+/#\nlet t = /x[  ]y/\nlet u = a / b\n"
+    );
+}
