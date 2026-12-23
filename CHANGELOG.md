@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- `clsaver code` now scans Kotlin/Scala/Dart `${...}` string interpolation holes as code: a nested string inside a hole no longer ends the outer string early, so `"url ${dict["a // b"]} end"` is kept whole instead of being truncated at the `//` inside the hole. Dart raw strings (`r'...'`) are literal, with no holes or escapes.
 - `clsaver code` now scans Swift string interpolation holes (`\(...)`, and `\#(...)` in raw strings) as code: a nested string inside a hole no longer ends the outer string early, so `"url \(dict["a // b"]) end"` is kept whole instead of being truncated at the `//` inside the hole. A bare `\(` in a raw string stays literal text.
 - `clsaver code` now keeps Swift regex literals (`#/…/#`, `##/…/##` including multi-line bodies, and bare `/…/`) verbatim: previously the `//` in a URL pattern like `#/https?://…/#` truncated the line and significant space runs inside a pattern collapsed, corrupting it. Division (`a / b`) and real comments still work.
 - `clsaver code` now keeps Swift raw strings (`#"..."#`, `##"..."##`, `#"""..."""#`) verbatim: previously a `//` after a bare quote inside one truncated the line, and a `"""` without the closing hashes ended a raw multiline body early so its blank lines and space runs were dropped or collapsed, corrupting the string.

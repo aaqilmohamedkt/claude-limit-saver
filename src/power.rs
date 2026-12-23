@@ -564,6 +564,153 @@ fn swift_interpolation_end(chars: &[char], start: usize) -> Option<usize> {
     None
 }
 
+/// End (exclusive) of a Kotlin/Scala/Dart string body starting
+/// just past its opening quote at `start`, or None if it does
+/// not close on this line. `kind`: 0 Kotlin, 1 Scala, 2 Dart.
+/// `${...}` interpolation holes are scanned as code: a nested
+/// string inside a hole must not end the string early — treating
+/// the first inner quote as the close used to truncate
+/// `"url ${dict["a // b"]} end"` at the `//`. `$$` is a literal
+/// dollar in Scala interpolators.
+fn dollar_string_end(chars: &[char], start: usize, quote: char, kind: u8) -> Option<usize> {
+    let mut j = start;
+    while j < chars.len() {
+        match chars[j] {
+            '\\' => j += 2,
+            '$' if chars.get(j + 1) == Some(&'{') => {
+                j = dollar_hole_end(chars, j + 2, kind)?;
+            }
+            '$' if kind == 1 && chars.get(j + 1) == Some(&'$') => j += 2,
+            c if c == quote => return Some(j + 1),
+            _ => j += 1,
+        }
+    }
+    None
+}
+
+/// End (exclusive) of a triple-quoted Kotlin/Scala/Dart string
+/// body starting just past its opening triple at `start` (only
+/// reached inside a `${...}` hole on one line), or None if it
+/// does not close here. Holes inside are scanned as code too.
+fn dollar_triple_end(chars: &[char], start: usize, quote: char, kind: u8) -> Option<usize> {
+    let mut j = start;
+    while j < chars.len() {
+        if chars[j] == quote && chars.get(j + 1) == Some(&quote) && chars.get(j + 2) == Some(&quote)
+        {
+            return Some(j + 3);
+        }
+        if chars[j] == '$' && chars.get(j + 1) == Some(&'{') {
+            j = dollar_hole_end(chars, j + 2, kind)?;
+        } else {
+            j += 1;
+        }
+    }
+    None
+}
+
+/// End (exclusive) of a `${...}` interpolation hole starting
+/// just past its `{` at `start`, or None if it does not close
+/// on this line. Nested strings (including triple-quoted and
+/// Dart raw), char literals and block comments (nested in
+/// Kotlin/Scala) inside the hole are skipped whole, so quotes,
+/// braces and `//` inside them do not affect the depth. A `//`
+/// comment inside a hole comments out the rest of the line, so
+/// the string cannot close here.
+fn dollar_hole_end(chars: &[char], start: usize, kind: u8) -> Option<usize> {
+    let mut depth = 1usize;
+    let mut j = start;
+    while j < chars.len() {
+        let c = chars[j];
+        let triple = (c == '"' || (kind == 2 && c == '\''))
+            && chars.get(j + 1) == Some(&c)
+            && chars.get(j + 2) == Some(&c);
+        // Dart raw string `r'...'`/`r"..."`: no escapes, no holes.
+        let dart_raw = kind == 2
+            && c == 'r'
+            && matches!(chars.get(j + 1), Some('"' | '\''))
+            && !matches!(chars.get(j.wrapping_sub(1)), Some(p) if j > 0 && (p.is_alphanumeric() || *p == '_' || *p == '$'));
+        if triple {
+            j = dollar_triple_end(chars, j + 3, c, kind)?;
+        } else if dart_raw {
+            let q = chars[j + 1];
+            if chars.get(j + 2) == Some(&q) && chars.get(j + 3) == Some(&q) {
+                // Raw triple: verbatim until the closing triple.
+                let mut k = j + 4;
+                loop {
+                    if k + 2 >= chars.len() {
+                        return None;
+                    }
+                    if chars[k] == q && chars[k + 1] == q && chars[k + 2] == q {
+                        k += 3;
+                        break;
+                    }
+                    k += 1;
+                }
+                j = k;
+            } else {
+                let mut k = j + 2;
+                while k < chars.len() && chars[k] != q {
+                    k += 1;
+                }
+                if k >= chars.len() {
+                    return None;
+                }
+                j = k + 1;
+            }
+        } else if c == '"' || (kind == 2 && c == '\'') {
+            j = dollar_string_end(chars, j + 1, c, kind)?;
+        } else if c == '\'' {
+            // Kotlin/Scala char literal: escapes honoured, a
+            // quote or brace inside is content.
+            let mut k = j + 1;
+            loop {
+                match chars.get(k) {
+                    None => return None,
+                    Some('\\') => k += 2,
+                    Some('\'') => {
+                        k += 1;
+                        break;
+                    }
+                    Some(_) => k += 1,
+                }
+            }
+            j = k;
+        } else if c == '/' && chars.get(j + 1) == Some(&'*') {
+            let mut block = 1usize;
+            j += 2;
+            while j < chars.len() && block > 0 {
+                if kind != 2 && chars[j] == '/' && chars.get(j + 1) == Some(&'*') {
+                    block += 1;
+                    j += 2;
+                } else if chars[j] == '*' && chars.get(j + 1) == Some(&'/') {
+                    block -= 1;
+                    j += 2;
+                } else {
+                    j += 1;
+                }
+            }
+            if block > 0 {
+                return None;
+            }
+        } else if c == '/' && chars.get(j + 1) == Some(&'/') {
+            return None;
+        } else {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(j + 1);
+                    }
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+    }
+    None
+}
+
 /// Is the `'` at `i` a Rust lifetime/label (`'a`, `'static`,
 /// `'outer:`) rather than a char literal (`'a'`, `'\n'`)? A
 /// lifetime is an identifier not followed by a closing quote;
@@ -914,6 +1061,14 @@ pub fn minify_code(code: &str, lang: &str) -> String {
         "java" | "kotlin" | "kt" | "kts" | "scala" | "swift" | "dart"
     );
     let dart_lang = lang_lower == "dart";
+    // Kotlin/Scala/Dart `${...}` interpolation holes can contain
+    // nested strings (kind: 0 Kotlin, 1 Scala, 2 Dart).
+    let dollar_kind: Option<u8> = match lang_lower.as_str() {
+        "kotlin" | "kt" | "kts" => Some(0),
+        "scala" => Some(1),
+        "dart" => Some(2),
+        _ => None,
+    };
     let text_block_escapes = matches!(lang_lower.as_str(), "java" | "swift" | "dart");
     // Rust, Swift, Kotlin and Scala block comments nest:
     // `/* outer /* inner */ still comment */` is one comment.
@@ -1392,6 +1547,35 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                     // the hole; otherwise fall through to the
                     // plain quote handling below.
                     if let Some(end) = swift_string_end(&bytes, i + 1, 0, false) {
+                        s.extend(&bytes[i..end]);
+                        i = end;
+                        continue;
+                    }
+                }
+            }
+            if let Some(kind) = dollar_kind {
+                // Single-line string: copy whole if it closes on
+                // this line so `${...}` holes containing nested
+                // strings are not cut at a `//` inside the hole;
+                // otherwise fall through to plain quote handling.
+                // Dart raw strings have no holes/escapes, so a
+                // `${...}` or `\"` inside one is literal text.
+                let dart_raw = kind == 2
+                    && c == 'r'
+                    && matches!(next, Some('"' | '\''))
+                    && !(bytes.get(i + 2) == next.as_ref() && bytes.get(i + 3) == next.as_ref())
+                    && !matches!(s.chars().last(), Some(p) if p.is_ascii_alphanumeric() || p == '_' || p == '$');
+                if dart_raw {
+                    let q = next.unwrap();
+                    if let Some(end) = bytes[i + 2..].iter().position(|n| *n == q) {
+                        s.extend(&bytes[i..i + 3 + end]);
+                        i += 3 + end;
+                        continue;
+                    }
+                } else if (c == '"' || (kind == 2 && c == '\''))
+                    && !(next == Some(c) && bytes.get(i + 2) == Some(&c))
+                {
+                    if let Some(end) = dollar_string_end(&bytes, i + 1, c, kind) {
                         s.extend(&bytes[i..end]);
                         i = end;
                         continue;
@@ -1894,6 +2078,35 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                     last_space = false;
                     i = end;
                     continue;
+                }
+            }
+            if let Some(kind) = dollar_kind {
+                // Single-line string on this line: spaces inside
+                // (and inside `${...}` holes' nested strings) are
+                // content. Dart raw strings are literal.
+                let dart_raw = kind == 2
+                    && c == 'r'
+                    && matches!(chars.get(i + 1), Some('"' | '\''))
+                    && !(chars.get(i + 2) == chars.get(i + 1)
+                        && chars.get(i + 3) == chars.get(i + 1))
+                    && !matches!(collapsed.chars().last(), Some(p) if p.is_ascii_alphanumeric() || p == '_' || p == '$');
+                if dart_raw {
+                    let q = chars[i + 1];
+                    if let Some(end) = chars[i + 2..].iter().position(|n| *n == q) {
+                        collapsed.extend(&chars[i..i + 3 + end]);
+                        last_space = false;
+                        i += 3 + end;
+                        continue;
+                    }
+                } else if (c == '"' || (kind == 2 && c == '\''))
+                    && !(chars.get(i + 1) == Some(&c) && chars.get(i + 2) == Some(&c))
+                {
+                    if let Some(end) = dollar_string_end(&chars, i + 1, c, kind) {
+                        collapsed.extend(&chars[i..end]);
+                        last_space = false;
+                        i = end;
+                        continue;
+                    }
                 }
             }
             if text_block_lang {
@@ -3630,6 +3843,30 @@ mod tests {
         assert_eq!(
             minify_code(swift, "swift"),
             "let s = \"url \\(dict[\"a // b\"]) end\"\nlet t = \"x \\(foo(\"y // z\", 1))  spaced   inside\"\nlet u = #\"raw \\(literal) \\#(dict[#\"k\"#]) tail\"#\nlet v = \"a \\(x /* ) \" */ + 1) b\"\nlet w = 1\n"
+        );
+    }
+
+    #[test]
+    fn minify_dollar_interpolation_holes_keep_nested_strings() {
+        // A nested string inside a Kotlin/Scala/Dart `${...}`
+        // hole ended the outer string at its first quote, so a
+        // `//` inside the hole truncated the line. Holes are
+        // scanned as code (nested strings, char literals, block
+        // comments); Dart raw strings have no holes at all.
+        let kotlin = "// header\nval s = \"url ${dict[\"a // b\"]} end\" // real\nval t = \"x ${foo(\"y // z\", '}')}  spaced   inside\"\nval u = \"a ${x /* } \" */ + 1} b\"\nval w = 1 // tail\n";
+        assert_eq!(
+            minify_code(kotlin, "kotlin"),
+            "val s = \"url ${dict[\"a // b\"]} end\"\nval t = \"x ${foo(\"y // z\", '}')}  spaced   inside\"\nval u = \"a ${x /* } \" */ + 1} b\"\nval w = 1\n"
+        );
+        let scala = "val s = s\"url ${dict(\"a // b\")} end\" // real\nval t = s\"cost $$5 ${x}  spaced   inside\"\nval w = 1 // tail\n";
+        assert_eq!(
+            minify_code(scala, "scala"),
+            "val s = s\"url ${dict(\"a // b\")} end\"\nval t = s\"cost $$5 ${x}  spaced   inside\"\nval w = 1\n"
+        );
+        let dart = "var s = 'url ${dict['a // b']} end'; // real\nvar t = \"x ${foo('y // z')}  spaced   inside\";\nvar u = r'raw ${literal} \\'; // real\nvar w = 1; // tail\n";
+        assert_eq!(
+            minify_code(dart, "dart"),
+            "var s = 'url ${dict['a // b']} end';\nvar t = \"x ${foo('y // z')}  spaced   inside\";\nvar u = r'raw ${literal} \\';\nvar w = 1;\n"
         );
     }
 

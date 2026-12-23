@@ -933,3 +933,23 @@ fn code_keeps_swift_interpolation_holes_verbatim() {
         "let s = \"url \\(dict[\"a // b\"]) end\"\nlet w = 1\n"
     );
 }
+
+#[test]
+fn code_keeps_dollar_interpolation_holes_verbatim() {
+    // .kt infers kotlin: a nested string inside a `${...}` hole
+    // must not end the outer string, so a `//` inside the hole
+    // is not a comment.
+    let path = std::env::temp_dir().join("clsaver-kotlin-interp-test.kt");
+    std::fs::write(
+        &path,
+        "val s = \"url ${dict[\"a // b\"]} end\" // real\nval w = 1\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "val s = \"url ${dict[\"a // b\"]} end\"\nval w = 1\n"
+    );
+}
