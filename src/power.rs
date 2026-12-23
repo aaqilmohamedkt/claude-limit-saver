@@ -469,7 +469,7 @@ fn php_heredoc_label(bytes: &[char], i: usize) -> Option<String> {
 }
 
 /// Code-aware minification preserving semantics: strips comments
-/// (string-aware for //, /* */, trailing # and markup `<!-- -->`;
+/// (string-aware for //, /* */, trailing #, markup `<!-- -->` and OCaml `(* *)`;
 /// JS regex literals, Rust raw strings, PHP heredocs, CSS
 /// `url(...)`, CDATA and HTML raw-text elements kept verbatim), blank lines
 /// and trailing space, collapses runs of spaces outside strings.
@@ -546,6 +546,11 @@ pub fn minify_code(code: &str, lang: &str) -> String {
         lang_lower.as_str(),
         "html" | "htm" | "xhtml" | "xml" | "svg"
     );
+    // OCaml comments are `(* ... *)` and nest; there are no `//`,
+    // `/* */` or regex literals (those are operators/division),
+    // `'a` is a type variable (not a char literal), and quoted
+    // strings `{id|...|id}` are content verbatim across lines.
+    let paren_lang = matches!(lang_lower.as_str(), "ocaml" | "ml" | "mli");
     let mut in_html_comment = false;
     let mut in_cdata = false;
     let mut in_raw_text: Option<&'static str> = None;
@@ -557,6 +562,8 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     // [[...]] are content; long comments --[[...]] are dropped.
     let mut in_lua_long: Option<(bool, usize)> = None;
     let mut brace_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut in_quoted: Option<String> = None;
     let mut in_pragma = false;
     let mut out_lines: Vec<String> = Vec::new();
     let mut in_block_comment = false;
@@ -616,12 +623,14 @@ pub fn minify_code(code: &str, lang: &str) -> String {
         let started_in_raw = in_raw.is_some();
         let started_in_lua_string = matches!(in_lua_long, Some((false, _)));
         let started_in_markup_raw = in_cdata || in_raw_text.is_some();
+        let started_in_quoted = in_quoted.is_some();
         let line_start_in_tag = in_tag;
         let line_start_markup_quote = markup_quote;
         let bytes: Vec<char> = if started_in_template
             || started_in_raw
             || started_in_lua_string
             || started_in_markup_raw
+            || started_in_quoted
         {
             raw.chars().collect()
         } else {
@@ -656,6 +665,31 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                     brace_depth -= 1;
                     i += 2;
                 } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if paren_depth > 0 {
+                if c == '(' && next == Some('*') {
+                    paren_depth += 1;
+                    i += 2;
+                } else if c == '*' && next == Some(')') {
+                    paren_depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if let Some(id) = &in_quoted {
+                // Quoted string content verbatim until `|id}`.
+                let close: Vec<char> = format!("|{id}}}").chars().collect();
+                if bytes[i..].starts_with(&close) {
+                    s.extend(&close);
+                    i += close.len();
+                    in_quoted = None;
+                } else {
+                    s.push(c);
                     i += 1;
                 }
                 continue;
@@ -782,6 +816,38 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 if let Some(end) = css_url_end(&bytes, i, s.chars().last()) {
                     s.extend(&bytes[i..end]);
                     i = end;
+                    continue;
+                }
+            }
+            if paren_lang {
+                if c == '(' && next == Some('*') && bytes.get(i + 2) != Some(&')') {
+                    if !s.is_empty() && !s.ends_with(char::is_whitespace) {
+                        s.push(' ');
+                    }
+                    paren_depth = 1;
+                    i += 2;
+                    continue;
+                }
+                if c == '{' {
+                    // Quoted string `{id|...|id}` (id may be empty).
+                    let mut j = i + 1;
+                    while bytes
+                        .get(j)
+                        .is_some_and(|n| n.is_ascii_lowercase() || n.is_ascii_digit() || *n == '_')
+                    {
+                        j += 1;
+                    }
+                    if bytes.get(j) == Some(&'|') {
+                        s.extend(&bytes[i..=j]);
+                        in_quoted = Some(bytes[i + 1..j].iter().collect());
+                        i = j + 1;
+                        continue;
+                    }
+                }
+                if c == '\'' && rust_lifetime(&bytes, i) {
+                    // Type variable `'a`, not a char literal.
+                    s.push(c);
+                    i += 1;
                     continue;
                 }
             }
@@ -912,10 +978,21 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 i += 1;
                 continue;
             }
-            if c == '/' && next == Some('/') && !plain_css && !dash_lang && !markup_lang {
+            if c == '/'
+                && next == Some('/')
+                && !plain_css
+                && !dash_lang
+                && !markup_lang
+                && !paren_lang
+            {
                 break;
             }
-            if c == '/' && next == Some('*') && (!dash_lang || sql_lang) && !markup_lang {
+            if c == '/'
+                && next == Some('*')
+                && (!dash_lang || sql_lang)
+                && !markup_lang
+                && !paren_lang
+            {
                 // A block comment is a token separator: removing it
                 // must not glue the surrounding tokens together
                 // (`int/**/count` -> `intcount`, `a-/*c*/-b` ->
@@ -933,6 +1010,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 && !dash_lang
                 && !php_lang
                 && !markup_lang
+                && !paren_lang
                 && regex_can_start(&s)
             {
                 // Regex literal: copy verbatim so a `//` or quote
@@ -950,7 +1028,12 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             // An attribute value may span lines.
             markup_quote = quote;
         }
-        if started_in_template || started_in_raw || started_in_lua_string || started_in_markup_raw {
+        if started_in_template
+            || started_in_raw
+            || started_in_lua_string
+            || started_in_markup_raw
+            || started_in_quoted
+        {
             // String content: no blank-line dropping, no space
             // collapsing. Trailing space is content while the
             // string is still open at end of line.
@@ -959,6 +1042,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 || matches!(in_lua_long, Some((false, _)))
                 || in_cdata
                 || in_raw_text.is_some()
+                || in_quoted.is_some()
             {
                 out_lines.push(s);
             } else {
@@ -966,7 +1050,12 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             }
             continue;
         }
-        let trimmed_end = if in_template || in_raw.is_some() || in_cdata || in_raw_text.is_some() {
+        let trimmed_end = if in_template
+            || in_raw.is_some()
+            || in_cdata
+            || in_raw_text.is_some()
+            || in_quoted.is_some()
+        {
             s.clone()
         } else {
             s.trim_end().to_string()
@@ -1074,6 +1163,35 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                     }
                 }
             }
+            if paren_lang && c == '{' {
+                // Quoted string on this line: spaces are content.
+                let mut j = i + 1;
+                while chars
+                    .get(j)
+                    .is_some_and(|n| n.is_ascii_lowercase() || n.is_ascii_digit() || *n == '_')
+                {
+                    j += 1;
+                }
+                if chars.get(j) == Some(&'|') {
+                    let id: String = chars[i + 1..j].iter().collect();
+                    let close: Vec<char> = format!("|{id}}}").chars().collect();
+                    let mut end = j + 1;
+                    while end < chars.len() && !chars[end..].starts_with(&close) {
+                        end += 1;
+                    }
+                    let end = (end + close.len()).min(chars.len());
+                    collapsed.extend(&chars[i..end]);
+                    last_space = false;
+                    i = end;
+                    continue;
+                }
+            }
+            if paren_lang && c == '\'' && rust_lifetime(&chars, i) {
+                collapsed.push(c);
+                last_space = false;
+                i += 1;
+                continue;
+            }
             if css_lang {
                 if let Some(end) = css_url_end(&chars, i, collapsed.chars().last()) {
                     // URL contents verbatim: spaces in a data URI
@@ -1102,6 +1220,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 && !dash_lang
                 && !php_lang
                 && !markup_lang
+                && !paren_lang
                 && regex_can_start(&collapsed)
             {
                 // Regex literal verbatim: its spaces are pattern.
@@ -1161,7 +1280,12 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             i += 1;
         }
         // Trailing space inside a still-open string is content.
-        if in_template || in_raw.is_some() || in_cdata || in_raw_text.is_some() {
+        if in_template
+            || in_raw.is_some()
+            || in_cdata
+            || in_raw_text.is_some()
+            || in_quoted.is_some()
+        {
             out_lines.push(format!("{}{}", indent, collapsed));
         } else {
             out_lines.push(format!("{}{}", indent, collapsed.trim_end()));
@@ -2548,6 +2672,19 @@ mod tests {
             "{-# LANGUAGE OverloadedStrings #-}\nx = 1 + 2\ny = \"{- not comment -}\"\nz = a b\n"
         );
         assert_eq!(minify_code("x = 1 {- c -} + 2\n", "elm"), "x = 1 + 2\n");
+    }
+
+    #[test]
+    fn minify_ocaml_paren_comments_keep_quoted_strings() {
+        // `(* ... *)` comments (nested, multi-line) were kept, so
+        // commented OCaml saved nothing; `(*` inside a string or
+        // quoted string `{id|...|id}` is data, `'a` is a type
+        // variable, and `//` is an operator, not a comment.
+        let ml = "(* header\n(* nested *) still comment *)\nlet inc x = x + 1 (* trailing *)\nlet s = \"(* not comment *)\"\nlet q = {sql|select  *  (* keep *)|sql}\nlet id : 'a -> 'a = fun x -> x (* id *)\nlet c = 'x'\nlet y = a // b\nlet t = {|line one\n\n  spaced   out (* keep *)|}\nlet z = 2\n";
+        assert_eq!(
+            minify_code(ml, "ocaml"),
+            "let inc x = x + 1\nlet s = \"(* not comment *)\"\nlet q = {sql|select  *  (* keep *)|sql}\nlet id : 'a -> 'a = fun x -> x\nlet c = 'x'\nlet y = a // b\nlet t = {|line one\n\n  spaced   out (* keep *)|}\nlet z = 2\n"
+        );
     }
 
     #[test]

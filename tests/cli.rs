@@ -784,3 +784,21 @@ fn code_strips_html_comments_keeps_urls_and_pre() {
         "<a href=http://example.com/x>link</a>\n<pre>\n  keep   spaces\n\n</pre>\n"
     );
 }
+
+#[test]
+fn code_strips_ocaml_comments_keeps_quoted_strings() {
+    // .ml infers ocaml: (* *) comments go, quoted strings stay.
+    let path = std::env::temp_dir().join("clsaver-ocaml-test.ml");
+    std::fs::write(
+        &path,
+        "(* header *)\nlet inc x = x + 1 (* trailing *)\nlet q = {|a  b (* keep *)|}\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "let inc x = x + 1\nlet q = {|a  b (* keep *)|}\n"
+    );
+}

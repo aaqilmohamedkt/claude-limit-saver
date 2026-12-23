@@ -479,6 +479,7 @@ fn lang_of(args: &[String], text: &str) -> String {
             "sql" => Some("sql"),
             "hs" | "lhs" => Some("haskell"),
             "elm" => Some("elm"),
+            "ml" | "mli" => Some("ocaml"),
             "html" | "htm" | "xhtml" => Some("html"),
             "xml" => Some("xml"),
             "svg" => Some("svg"),
