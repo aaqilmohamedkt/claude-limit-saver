@@ -746,3 +746,22 @@ fn code_strips_haskell_brace_comments_keeps_pragma() {
         "{-# LANGUAGE OverloadedStrings #-}\nx = 1\n"
     );
 }
+
+#[test]
+fn code_strips_php_hash_comments_keeps_heredoc() {
+    // .php infers php: # comments go, #[...] attributes and
+    // heredoc bodies stay verbatim.
+    let path = std::env::temp_dir().join("clsaver-php-test.php");
+    std::fs::write(
+        &path,
+        "<?php\n# gone\n$x = 1; # tail\n$t = <<<EOT\nkeep // this\n\n  and   this\nEOT;\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "<?php\n$x = 1;\n$t = <<<EOT\nkeep // this\n\n  and   this\nEOT;\n"
+    );
+}

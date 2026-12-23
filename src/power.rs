@@ -423,9 +423,54 @@ fn css_url_end(chars: &[char], i: usize, prev: Option<char>) -> Option<usize> {
     Some(chars.len())
 }
 
+/// PHP heredoc/nowdoc opener at `i`: `<<<LABEL`, `<<<'LABEL'` or
+/// `<<<"LABEL"` with nothing after the label on the line. Returns
+/// the label whose line closes the string.
+fn php_heredoc_label(bytes: &[char], i: usize) -> Option<String> {
+    if bytes.get(i) != Some(&'<')
+        || bytes.get(i + 1) != Some(&'<')
+        || bytes.get(i + 2) != Some(&'<')
+    {
+        return None;
+    }
+    let mut j = i + 3;
+    while matches!(bytes.get(j), Some(' ') | Some('\t')) {
+        j += 1;
+    }
+    let quote = match bytes.get(j) {
+        Some(q @ ('\'' | '"')) => {
+            j += 1;
+            Some(*q)
+        }
+        _ => None,
+    };
+    let start = j;
+    match bytes.get(j) {
+        Some(c) if c.is_ascii_alphabetic() || *c == '_' => j += 1,
+        _ => return None,
+    }
+    while matches!(bytes.get(j), Some(c) if c.is_ascii_alphanumeric() || *c == '_') {
+        j += 1;
+    }
+    if let Some(q) = quote {
+        if bytes.get(j) != Some(&q) {
+            return None;
+        }
+        j += 1;
+    }
+    if bytes[j..].iter().any(|c| !c.is_whitespace()) {
+        return None;
+    }
+    Some(
+        bytes[start..j - usize::from(quote.is_some())]
+            .iter()
+            .collect(),
+    )
+}
+
 /// Code-aware minification preserving semantics: strips comments
 /// (string-aware for //, /* */ and trailing #; JS regex literals,
-/// Rust raw strings and CSS `url(...)` kept verbatim), blank lines
+/// Rust raw strings, PHP heredocs and CSS `url(...)` kept verbatim), blank lines
 /// and trailing space, collapses runs of spaces outside strings.
 /// Indentation is kept (Python-safe). Never joins lines, never
 /// renames anything.
@@ -486,6 +531,11 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     // must be kept verbatim.
     let brace_lang = matches!(lang_lower.as_str(), "haskell" | "hs" | "elm");
     let sql_lang = matches!(lang_lower.as_str(), "sql" | "pgsql" | "mysql");
+    // PHP also comments with `#` (but `#[...]` is an attribute, not
+    // a comment), has heredoc/nowdoc strings whose bodies are data,
+    // and has no regex literals, so `/` is always division.
+    let php_lang = lang_lower == "php";
+    let mut in_heredoc: Option<String> = None;
     // Lua long bracket state: (is_comment, `=` level). Long strings
     // [[...]] are content; long comments --[[...]] are dropped.
     let mut in_lua_long: Option<(bool, usize)> = None;
@@ -498,6 +548,24 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     let mut in_raw: Option<usize> = None;
     for raw in code.lines() {
         let line = raw.trim_end();
+        if let Some(label) = &in_heredoc {
+            // Heredoc body is string content: keep every line
+            // verbatim (blank lines, trailing space, `//`, `#`)
+            // until the closing label line.
+            let trimmed = raw.trim_start();
+            let closes = trimmed.starts_with(label.as_str())
+                && !matches!(
+                    trimmed[label.len()..].chars().next(),
+                    Some(c) if c.is_ascii_alphanumeric() || c == '_'
+                );
+            if closes {
+                out_lines.push(line.to_string());
+                in_heredoc = None;
+            } else {
+                out_lines.push(raw.to_string());
+            }
+            continue;
+        }
         if hash_lang {
             if in_triple_quote.is_none()
                 && line.trim_start().starts_with('#')
@@ -690,6 +758,18 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                     continue;
                 }
             }
+            if php_lang {
+                if let Some(label) = php_heredoc_label(&bytes, i) {
+                    // Opener ends the line; the body starts next
+                    // line and is kept verbatim until the label.
+                    s.extend(&bytes[i..]);
+                    in_heredoc = Some(label);
+                    break;
+                }
+                if c == '#' && next != Some('[') {
+                    break;
+                }
+            }
             if c == '"' || c == '\'' || c == '`' {
                 // Apostrophes in prose-like code are rare; treat ' as quote
                 // only when it looks like a char/string start.
@@ -714,7 +794,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 i += 2;
                 continue;
             }
-            if c == '/' && !css_lang && !dash_lang && regex_can_start(&s) {
+            if c == '/' && !css_lang && !dash_lang && !php_lang && regex_can_start(&s) {
                 // Regex literal: copy verbatim so a `//` or quote
                 // inside it is not mistaken for comment/string.
                 let end = regex_end(&bytes, i);
@@ -823,7 +903,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                     continue;
                 }
             }
-            if c == '/' && !css_lang && !dash_lang && regex_can_start(&collapsed) {
+            if c == '/' && !css_lang && !dash_lang && !php_lang && regex_can_start(&collapsed) {
                 // Regex literal verbatim: its spaces are pattern.
                 let end = regex_end(&chars, i);
                 collapsed.extend(&chars[i..end]);
@@ -2251,6 +2331,19 @@ mod tests {
             "{-# LANGUAGE OverloadedStrings #-}\nx = 1 + 2\ny = \"{- not comment -}\"\nz = a b\n"
         );
         assert_eq!(minify_code("x = 1 {- c -} + 2\n", "elm"), "x = 1 + 2\n");
+    }
+
+    #[test]
+    fn minify_php_hash_comments_and_heredocs() {
+        // PHP `#` comments were kept, and heredoc bodies were
+        // minified as code: a `//` inside one truncated the line,
+        // blank lines dropped and space runs collapsed, corrupting
+        // the string. `#[...]` attributes and `#` in strings stay.
+        let php = "<?php\n# header\n$x = 1; # trailing\n#[Route(\"/a#b\")] function f() {}\n$s = \"# not comment\"; // real\n$t = <<<EOT\nhello // not comment\n\n  spaced   out # keep\nEOT;\n$u = <<<'NOW'\nraw $x // keep\nNOW;\n$q = $a / $b / $c; // divide\necho $x;\n";
+        assert_eq!(
+            minify_code(php, "php"),
+            "<?php\n$x = 1;\n#[Route(\"/a#b\")] function f() {}\n$s = \"# not comment\";\n$t = <<<EOT\nhello // not comment\n\n  spaced   out # keep\nEOT;\n$u = <<<'NOW'\nraw $x // keep\nNOW;\n$q = $a / $b / $c;\necho $x;\n"
+        );
     }
 
     #[test]

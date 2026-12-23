@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- `clsaver code` now strips PHP `#` comments (keeping `#[...]` attributes and `#` inside strings) and keeps heredoc/nowdoc bodies verbatim; previously `#` comments were kept and a `//` inside a heredoc truncated the line while blank lines and space runs in the body were dropped or collapsed, corrupting the string.
 - `clsaver code` now strips Haskell/Elm `{- ... -}` block comments (nested and multi-line, string-aware) while keeping `{-# ... #-}` pragmas verbatim; previously block comments were kept, so commented Haskell saved almost nothing.
 - `clsaver code` now handles Lua/SQL/Haskell/Elm `--` comments (string-aware; Lua long strings `[[...]]` kept verbatim, long comments `--[[...]]` dropped, SQL `/* */` still stripped) and `.lua`/`.sql`/`.hs`/`.elm` files infer their language. Previously Lua `a // b` floor division was mistaken for a C comment and truncated, corrupting the code, while real `--` comments were kept.
 - `clsaver code` now keeps CSS/SCSS/Less `url(...)` contents verbatim: an unquoted `url(http://…)` was mistaken for a `//` comment and truncated, corrupting the stylesheet. Plain CSS no longer treats `//` as a comment (SCSS/Less still strip real `//` comments), `calc()` division is not read as a regex literal, and `.css`/`.scss`/`.less` files infer their language from the extension.
