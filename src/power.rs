@@ -460,9 +460,16 @@ enum Json {
     Obj(Vec<(String, Json)>),
 }
 
+/// Nesting cap for the recursive parser/emitter/pruner. Without it,
+/// adversarial input like 100k nested `[` overflows the stack and aborts
+/// (exit 134) instead of returning a clean error. 256 is far beyond any
+/// real payload (serde_json defaults to 128).
+const MAX_JSON_DEPTH: usize = 256;
+
 struct Parser<'a> {
     b: &'a [u8],
     i: usize,
+    depth: usize,
 }
 impl<'a> Parser<'a> {
     fn ws(&mut self) {
@@ -478,6 +485,15 @@ impl<'a> Parser<'a> {
             .ok_or_else(|| "unexpected end of JSON".to_string())
     }
     fn value(&mut self) -> Result<Json, String> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err(format!("JSON nested deeper than {} levels", MAX_JSON_DEPTH));
+        }
+        self.depth += 1;
+        let result = self.value_inner();
+        self.depth -= 1;
+        result
+    }
+    fn value_inner(&mut self) -> Result<Json, String> {
         match self.peek()? {
             b'{' => {
                 self.i += 1;
@@ -742,6 +758,7 @@ pub fn compact_json(text: &str, mode: Mode) -> Result<String, String> {
     let mut p = Parser {
         b: text.as_bytes(),
         i: 0,
+        depth: 0,
     };
     let v = p.value()?;
     p.ws();
@@ -863,6 +880,7 @@ pub fn estimate_transcript(text: &str) -> Result<TranscriptReport, String> {
         let mut parser = Parser {
             b: line.as_bytes(),
             i: 0,
+            depth: 0,
         };
         let value = parser
             .value()
@@ -1628,6 +1646,18 @@ mod tests {
         let agg = compact_json(&text, Mode::Aggressive).unwrap();
         assert!(agg.contains("_truncated"));
         assert!(agg.len() < text.len());
+    }
+
+    #[test]
+    fn json_deep_nesting_errors_instead_of_stack_overflow() {
+        // 100k nested arrays used to abort with a stack overflow.
+        let deep = format!("{}{}", "[".repeat(100_000), "]".repeat(100_000));
+        let err = compact_json(&deep, Mode::Safe).unwrap_err();
+        assert!(err.contains("nested deeper"), "got: {}", err);
+        assert!(compact_json(&deep, Mode::Aggressive).is_err());
+        // Reasonable nesting still parses and round-trips.
+        let ok = format!("{}1{}", "[".repeat(100), "]".repeat(100));
+        assert_eq!(compact_json(&ok, Mode::Safe).unwrap().trim(), ok);
     }
 
     #[test]
