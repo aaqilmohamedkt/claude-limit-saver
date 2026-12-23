@@ -469,8 +469,9 @@ fn php_heredoc_label(bytes: &[char], i: usize) -> Option<String> {
 }
 
 /// Code-aware minification preserving semantics: strips comments
-/// (string-aware for //, /* */ and trailing #; JS regex literals,
-/// Rust raw strings, PHP heredocs and CSS `url(...)` kept verbatim), blank lines
+/// (string-aware for //, /* */, trailing # and markup `<!-- -->`;
+/// JS regex literals, Rust raw strings, PHP heredocs, CSS
+/// `url(...)`, CDATA and HTML raw-text elements kept verbatim), blank lines
 /// and trailing space, collapses runs of spaces outside strings.
 /// Indentation is kept (Python-safe). Never joins lines, never
 /// renames anything.
@@ -535,6 +536,22 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     // a comment), has heredoc/nowdoc strings whose bodies are data,
     // and has no regex literals, so `/` is always division.
     let php_lang = lang_lower == "php";
+    // HTML/XML/SVG: comments are `<!-- ... -->`; there are no `//`
+    // or `/* */` comments, so an unquoted `href=http://...` must
+    // not truncate at the `//`. CDATA sections and raw-text
+    // elements (pre/textarea/script/style) are content verbatim,
+    // and quotes only delimit attribute values inside a tag —
+    // an apostrophe in text (`don't`) starts no string.
+    let markup_lang = matches!(
+        lang_lower.as_str(),
+        "html" | "htm" | "xhtml" | "xml" | "svg"
+    );
+    let mut in_html_comment = false;
+    let mut in_cdata = false;
+    let mut in_raw_text: Option<&'static str> = None;
+    let mut pending_raw_text: Option<&'static str> = None;
+    let mut in_tag = false;
+    let mut markup_quote: Option<char> = None;
     let mut in_heredoc: Option<String> = None;
     // Lua long bracket state: (is_comment, `=` level). Long strings
     // [[...]] are content; long comments --[[...]] are dropped.
@@ -598,14 +615,27 @@ pub fn minify_code(code: &str, lang: &str) -> String {
         let started_in_template = in_template;
         let started_in_raw = in_raw.is_some();
         let started_in_lua_string = matches!(in_lua_long, Some((false, _)));
-        let bytes: Vec<char> = if started_in_template || started_in_raw || started_in_lua_string {
+        let started_in_markup_raw = in_cdata || in_raw_text.is_some();
+        let line_start_in_tag = in_tag;
+        let line_start_markup_quote = markup_quote;
+        let bytes: Vec<char> = if started_in_template
+            || started_in_raw
+            || started_in_lua_string
+            || started_in_markup_raw
+        {
             raw.chars().collect()
         } else {
             line.chars().collect()
         };
         let mut s = String::new();
         let mut i = 0;
-        let mut quote: Option<char> = if started_in_template { Some('`') } else { None };
+        let mut quote: Option<char> = if started_in_template {
+            Some('`')
+        } else if markup_lang {
+            markup_quote
+        } else {
+            None
+        };
         while i < bytes.len() {
             let c = bytes[i];
             let next = bytes.get(i + 1).copied();
@@ -673,11 +703,54 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 }
                 continue;
             }
+            if in_html_comment {
+                if c == '-' && next == Some('-') && bytes.get(i + 2) == Some(&'>') {
+                    in_html_comment = false;
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if in_cdata {
+                // CDATA is character data: `<!--` inside is text.
+                s.push(c);
+                if c == ']' && next == Some(']') && bytes.get(i + 2) == Some(&'>') {
+                    s.extend(&bytes[i + 1..i + 3]);
+                    i += 3;
+                    in_cdata = false;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if let Some(name) = in_raw_text {
+                // Raw-text content verbatim until its closing tag;
+                // `<!--`, `//` and blank lines inside are content.
+                let closes = c == '<'
+                    && next == Some('/')
+                    && bytes
+                        .get(i + 2..i + 2 + name.len())
+                        .is_some_and(|t| t.iter().collect::<String>().eq_ignore_ascii_case(name))
+                    && matches!(
+                        bytes.get(i + 2 + name.len()),
+                        None | Some('>' | '/' | ' ' | '\t')
+                    );
+                if closes {
+                    in_raw_text = None;
+                    // Fall through: process the closing tag normally.
+                } else {
+                    s.push(c);
+                    i += 1;
+                    continue;
+                }
+            }
             if let Some(q) = quote {
                 s.push(c);
                 // Go raw strings have no escapes: a backslash before
-                // the closing backtick is literal content.
-                if c == '\\' && !(go_raw && q == '`') {
+                // the closing backtick is literal content. Markup
+                // attribute values have no backslash escapes either.
+                if c == '\\' && !(go_raw && q == '`') && !markup_lang {
                     if let Some(n) = next {
                         s.push(n);
                         i += 2;
@@ -770,18 +843,79 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                     break;
                 }
             }
-            if c == '"' || c == '\'' || c == '`' {
+            if markup_lang && c == '<' && !in_tag {
+                if next == Some('!')
+                    && bytes.get(i + 2) == Some(&'-')
+                    && bytes.get(i + 3) == Some(&'-')
+                {
+                    // Removing a markup comment must not add a
+                    // space: `a<!--x-->b` renders as `ab`.
+                    in_html_comment = true;
+                    i += 4;
+                    continue;
+                }
+                if bytes[i..].starts_with(&['<', '!', '[', 'C', 'D', 'A', 'T', 'A', '[']) {
+                    s.extend(&bytes[i..i + 9]);
+                    i += 9;
+                    in_cdata = true;
+                    continue;
+                }
+                let closing = next == Some('/');
+                let name_start = if closing { i + 2 } else { i + 1 };
+                if matches!(bytes.get(name_start), Some(n) if n.is_ascii_alphabetic())
+                    || matches!(next, Some('!' | '?'))
+                {
+                    in_tag = true;
+                    pending_raw_text = None;
+                    if !closing {
+                        let name: String = bytes[name_start..]
+                            .iter()
+                            .take_while(|n| n.is_ascii_alphanumeric())
+                            .collect::<String>()
+                            .to_ascii_lowercase();
+                        pending_raw_text = match name.as_str() {
+                            "pre" => Some("pre"),
+                            "textarea" => Some("textarea"),
+                            "script" => Some("script"),
+                            "style" => Some("style"),
+                            _ => None,
+                        };
+                    }
+                    s.push(c);
+                    i += 1;
+                    continue;
+                }
+                // A bare `<` in text (`a < b`) is literal.
+                s.push(c);
+                i += 1;
+                continue;
+            }
+            if markup_lang && c == '>' && in_tag {
+                in_tag = false;
+                if let Some(name) = pending_raw_text.take() {
+                    // `<script ... />` is self-closed (XHTML/SVG
+                    // author intent); otherwise raw text follows.
+                    if !s.trim_end().ends_with('/') {
+                        in_raw_text = Some(name);
+                    }
+                }
+                s.push(c);
+                i += 1;
+                continue;
+            }
+            if (c == '"' || c == '\'' || c == '`') && (!markup_lang || in_tag) {
                 // Apostrophes in prose-like code are rare; treat ' as quote
-                // only when it looks like a char/string start.
+                // only when it looks like a char/string start. In
+                // markup only attribute values are quoted strings.
                 quote = Some(c);
                 s.push(c);
                 i += 1;
                 continue;
             }
-            if c == '/' && next == Some('/') && !plain_css && !dash_lang {
+            if c == '/' && next == Some('/') && !plain_css && !dash_lang && !markup_lang {
                 break;
             }
-            if c == '/' && next == Some('*') && (!dash_lang || sql_lang) {
+            if c == '/' && next == Some('*') && (!dash_lang || sql_lang) && !markup_lang {
                 // A block comment is a token separator: removing it
                 // must not glue the surrounding tokens together
                 // (`int/**/count` -> `intcount`, `a-/*c*/-b` ->
@@ -794,7 +928,13 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 i += 2;
                 continue;
             }
-            if c == '/' && !css_lang && !dash_lang && !php_lang && regex_can_start(&s) {
+            if c == '/'
+                && !css_lang
+                && !dash_lang
+                && !php_lang
+                && !markup_lang
+                && regex_can_start(&s)
+            {
                 // Regex literal: copy verbatim so a `//` or quote
                 // inside it is not mistaken for comment/string.
                 let end = regex_end(&bytes, i);
@@ -806,18 +946,27 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             i += 1;
         }
         in_template = template_lang && quote == Some('`');
-        if started_in_template || started_in_raw || started_in_lua_string {
+        if markup_lang {
+            // An attribute value may span lines.
+            markup_quote = quote;
+        }
+        if started_in_template || started_in_raw || started_in_lua_string || started_in_markup_raw {
             // String content: no blank-line dropping, no space
             // collapsing. Trailing space is content while the
             // string is still open at end of line.
-            if in_template || in_raw.is_some() || matches!(in_lua_long, Some((false, _))) {
+            if in_template
+                || in_raw.is_some()
+                || matches!(in_lua_long, Some((false, _)))
+                || in_cdata
+                || in_raw_text.is_some()
+            {
                 out_lines.push(s);
             } else {
                 out_lines.push(s.trim_end().to_string());
             }
             continue;
         }
-        let trimmed_end = if in_template || in_raw.is_some() {
+        let trimmed_end = if in_template || in_raw.is_some() || in_cdata || in_raw_text.is_some() {
             s.clone()
         } else {
             s.trim_end().to_string()
@@ -829,7 +978,12 @@ pub fn minify_code(code: &str, lang: &str) -> String {
         let indent_len = trimmed_end.len() - trimmed_end.trim_start().len();
         let (indent, rest) = trimmed_end.split_at(indent_len);
         let mut collapsed = String::new();
-        let mut q: Option<char> = None;
+        let mut q: Option<char> = if markup_lang {
+            line_start_markup_quote
+        } else {
+            None
+        };
+        let mut collapse_in_tag = line_start_in_tag;
         let mut raw_hashes: Option<usize> = None;
         let mut lua_long_level: Option<usize> = None;
         let mut last_space = false;
@@ -868,7 +1022,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             }
             if let Some(qq) = q {
                 collapsed.push(c);
-                if c == '\\' {
+                if c == '\\' && !markup_lang {
                     if let Some(n) = chars.get(i + 1) {
                         collapsed.push(*n);
                         i += 1;
@@ -879,6 +1033,46 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 last_space = false;
                 i += 1;
                 continue;
+            }
+            if markup_lang && chars[i..].starts_with(&['<', '!', '[', 'C', 'D', 'A', 'T', 'A', '['])
+            {
+                // CDATA content verbatim: its spaces are data.
+                let mut end = i + 9;
+                while end < chars.len()
+                    && !(chars[end] == ']'
+                        && chars.get(end + 1) == Some(&']')
+                        && chars.get(end + 2) == Some(&'>'))
+                {
+                    end += 1;
+                }
+                let end = (end + 3).min(chars.len());
+                collapsed.extend(&chars[i..end]);
+                last_space = false;
+                i = end;
+                continue;
+            }
+            if markup_lang && c == '<' {
+                // Raw-text element opening on this line: content
+                // after its `>` is verbatim to end of line.
+                let name: String = chars[i + 1..]
+                    .iter()
+                    .take_while(|n| n.is_ascii_alphanumeric())
+                    .collect::<String>()
+                    .to_ascii_lowercase();
+                if matches!(name.as_str(), "pre" | "textarea" | "script" | "style") {
+                    if let Some(gt) = chars[i..].iter().position(|n| *n == '>') {
+                        let gt = i + gt;
+                        if !chars[i..gt]
+                            .iter()
+                            .collect::<String>()
+                            .trim_end()
+                            .ends_with('/')
+                        {
+                            collapsed.extend(&chars[i..]);
+                            break;
+                        }
+                    }
+                }
             }
             if css_lang {
                 if let Some(end) = css_url_end(&chars, i, collapsed.chars().last()) {
@@ -903,7 +1097,13 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                     continue;
                 }
             }
-            if c == '/' && !css_lang && !dash_lang && !php_lang && regex_can_start(&collapsed) {
+            if c == '/'
+                && !css_lang
+                && !dash_lang
+                && !php_lang
+                && !markup_lang
+                && regex_can_start(&collapsed)
+            {
                 // Regex literal verbatim: its spaces are pattern.
                 let end = regex_end(&chars, i);
                 collapsed.extend(&chars[i..end]);
@@ -928,7 +1128,24 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                     continue;
                 }
             }
-            if c == '"' || c == '\'' || c == '`' {
+            if markup_lang && c == '<' && !collapse_in_tag {
+                let name_start = if chars.get(i + 1) == Some(&'/') {
+                    i + 2
+                } else {
+                    i + 1
+                };
+                if matches!(chars.get(name_start), Some(n) if n.is_ascii_alphabetic())
+                    || matches!(chars.get(i + 1), Some('!' | '?'))
+                {
+                    collapse_in_tag = true;
+                }
+                collapsed.push(c);
+                last_space = false;
+            } else if markup_lang && c == '>' && collapse_in_tag {
+                collapse_in_tag = false;
+                collapsed.push(c);
+                last_space = false;
+            } else if (c == '"' || c == '\'' || c == '`') && (!markup_lang || collapse_in_tag) {
                 q = Some(c);
                 collapsed.push(c);
                 last_space = false;
@@ -944,7 +1161,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             i += 1;
         }
         // Trailing space inside a still-open string is content.
-        if in_template || in_raw.is_some() {
+        if in_template || in_raw.is_some() || in_cdata || in_raw_text.is_some() {
             out_lines.push(format!("{}{}", indent, collapsed));
         } else {
             out_lines.push(format!("{}{}", indent, collapsed.trim_end()));
@@ -2343,6 +2560,26 @@ mod tests {
         assert_eq!(
             minify_code(php, "php"),
             "<?php\n$x = 1;\n#[Route(\"/a#b\")] function f() {}\n$s = \"# not comment\";\n$t = <<<EOT\nhello // not comment\n\n  spaced   out # keep\nEOT;\n$u = <<<'NOW'\nraw $x // keep\nNOW;\n$q = $a / $b / $c;\necho $x;\n"
+        );
+    }
+
+    #[test]
+    fn minify_markup_comments_keep_urls_and_raw_text() {
+        // Markup comments were kept, an unquoted href=http://...
+        // truncated at the `//`, and <pre> space runs/blank lines
+        // were collapsed/dropped. `<!--` in an attribute value or
+        // CDATA is data, an apostrophe in text starts no string,
+        // and removing a comment must not glue `a` and `b` apart.
+        let html = "<!-- nav -->\n<a href=http://example.com/x title=\"<!-- keep -->\">link</a> <!-- tail -->\n<p>don't <!-- gone --> stop</p>\n<p>a<!--x-->b</p>\n<!-- multi\nline -->\n<pre>\n  keep   spaces\n\n<!-- keep -->\n</pre>\n<script>\nlet u = \"http://x.test\"; // keep\n</script>\n";
+        assert_eq!(
+            minify_code(html, "html"),
+            "<a href=http://example.com/x title=\"<!-- keep -->\">link</a>\n<p>don't stop</p>\n<p>ab</p>\n<pre>\n  keep   spaces\n\n<!-- keep -->\n</pre>\n<script>\nlet u = \"http://x.test\"; // keep\n</script>\n"
+        );
+        let xml =
+            "<svg><![CDATA[  a <!-- keep -->  b  ]]></svg>\n<!-- gone -->\n<path d=\"M1  2\"/>\n";
+        assert_eq!(
+            minify_code(xml, "svg"),
+            "<svg><![CDATA[  a <!-- keep -->  b  ]]></svg>\n<path d=\"M1  2\"/>\n"
         );
     }
 

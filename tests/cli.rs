@@ -765,3 +765,22 @@ fn code_strips_php_hash_comments_keeps_heredoc() {
         "<?php\n$x = 1;\n$t = <<<EOT\nkeep // this\n\n  and   this\nEOT;\n"
     );
 }
+
+#[test]
+fn code_strips_html_comments_keeps_urls_and_pre() {
+    // .html infers html: <!-- --> comments go, unquoted
+    // href=http://... and <pre> bodies stay verbatim.
+    let path = std::env::temp_dir().join("clsaver-html-test.html");
+    std::fs::write(
+        &path,
+        "<!-- nav -->\n<a href=http://example.com/x>link</a>\n<pre>\n  keep   spaces\n\n</pre>\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "<a href=http://example.com/x>link</a>\n<pre>\n  keep   spaces\n\n</pre>\n"
+    );
+}
