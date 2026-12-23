@@ -473,6 +473,18 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     // regex literals, so a `/` there is division (e.g. `calc()`).
     let css_lang = matches!(lang_lower.as_str(), "css" | "scss" | "less");
     let plain_css = lang_lower == "css";
+    // Lua/SQL/Haskell comment with `--`, not `//`: Lua `//` is floor
+    // division and Haskell `//` can be an operator, so treating it
+    // as a comment truncates real code. Only SQL also has /* */.
+    let dash_lang = matches!(
+        lang_lower.as_str(),
+        "lua" | "sql" | "haskell" | "hs" | "elm" | "pgsql" | "mysql"
+    );
+    let lua_lang = lang_lower == "lua";
+    let sql_lang = matches!(lang_lower.as_str(), "sql" | "pgsql" | "mysql");
+    // Lua long bracket state: (is_comment, `=` level). Long strings
+    // [[...]] are content; long comments --[[...]] are dropped.
+    let mut in_lua_long: Option<(bool, usize)> = None;
     let mut out_lines: Vec<String> = Vec::new();
     let mut in_block_comment = false;
     let mut in_triple_quote: Option<char> = None;
@@ -511,7 +523,8 @@ pub fn minify_code(code: &str, lang: &str) -> String {
         // space included), so use the raw line, not the trimmed one.
         let started_in_template = in_template;
         let started_in_raw = in_raw.is_some();
-        let bytes: Vec<char> = if started_in_template || started_in_raw {
+        let started_in_lua_string = matches!(in_lua_long, Some((false, _)));
+        let bytes: Vec<char> = if started_in_template || started_in_raw || started_in_lua_string {
             raw.chars().collect()
         } else {
             line.chars().collect()
@@ -527,6 +540,25 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                     in_block_comment = false;
                     i += 2;
                 } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if let Some((is_comment, level)) = in_lua_long {
+                // Inside a Lua long string/comment until ]=level].
+                let closes = c == ']'
+                    && (0..level).all(|k| bytes.get(i + 1 + k) == Some(&'='))
+                    && bytes.get(i + 1 + level) == Some(&']');
+                if closes {
+                    if !is_comment {
+                        s.extend(&bytes[i..i + level + 2]);
+                    }
+                    i += level + 2;
+                    in_lua_long = None;
+                } else {
+                    if !is_comment {
+                        s.push(c);
+                    }
                     i += 1;
                 }
                 continue;
@@ -583,6 +615,38 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                     continue;
                 }
             }
+            if dash_lang && c == '-' && next == Some('-') {
+                // Lua --[[...]] / --[=[...]=] long comment spans lines;
+                // any other `--` comments out the rest of the line.
+                if lua_lang && bytes.get(i + 2) == Some(&'[') {
+                    let mut level = 0;
+                    while bytes.get(i + 3 + level) == Some(&'=') {
+                        level += 1;
+                    }
+                    if bytes.get(i + 3 + level) == Some(&'[') {
+                        if !s.is_empty() && !s.ends_with(char::is_whitespace) {
+                            s.push(' ');
+                        }
+                        in_lua_long = Some((true, level));
+                        i += 4 + level;
+                        continue;
+                    }
+                }
+                break;
+            }
+            if lua_lang && c == '[' {
+                // Lua long string [[...]] / [=[...]=]: content verbatim.
+                let mut level = 0;
+                while bytes.get(i + 1 + level) == Some(&'=') {
+                    level += 1;
+                }
+                if bytes.get(i + 1 + level) == Some(&'[') {
+                    s.extend(&bytes[i..i + level + 2]);
+                    in_lua_long = Some((false, level));
+                    i += level + 2;
+                    continue;
+                }
+            }
             if c == '"' || c == '\'' || c == '`' {
                 // Apostrophes in prose-like code are rare; treat ' as quote
                 // only when it looks like a char/string start.
@@ -591,10 +655,10 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 i += 1;
                 continue;
             }
-            if c == '/' && next == Some('/') && !plain_css {
+            if c == '/' && next == Some('/') && !plain_css && !dash_lang {
                 break;
             }
-            if c == '/' && next == Some('*') {
+            if c == '/' && next == Some('*') && (!dash_lang || sql_lang) {
                 // A block comment is a token separator: removing it
                 // must not glue the surrounding tokens together
                 // (`int/**/count` -> `intcount`, `a-/*c*/-b` ->
@@ -607,7 +671,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 i += 2;
                 continue;
             }
-            if c == '/' && !css_lang && regex_can_start(&s) {
+            if c == '/' && !css_lang && !dash_lang && regex_can_start(&s) {
                 // Regex literal: copy verbatim so a `//` or quote
                 // inside it is not mistaken for comment/string.
                 let end = regex_end(&bytes, i);
@@ -619,11 +683,11 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             i += 1;
         }
         in_template = template_lang && quote == Some('`');
-        if started_in_template || started_in_raw {
+        if started_in_template || started_in_raw || started_in_lua_string {
             // String content: no blank-line dropping, no space
             // collapsing. Trailing space is content while the
             // string is still open at end of line.
-            if in_template || in_raw.is_some() {
+            if in_template || in_raw.is_some() || matches!(in_lua_long, Some((false, _))) {
                 out_lines.push(s);
             } else {
                 out_lines.push(s.trim_end().to_string());
@@ -644,6 +708,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
         let mut collapsed = String::new();
         let mut q: Option<char> = None;
         let mut raw_hashes: Option<usize> = None;
+        let mut lua_long_level: Option<usize> = None;
         let mut last_space = false;
         let chars: Vec<char> = rest.chars().collect();
         let mut i = 0;
@@ -655,6 +720,22 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                     collapsed.extend(&chars[i..i + 1 + hashes]);
                     i += 1 + hashes;
                     raw_hashes = None;
+                } else {
+                    collapsed.push(c);
+                    i += 1;
+                }
+                last_space = false;
+                continue;
+            }
+            if let Some(level) = lua_long_level {
+                // Lua long-string content verbatim: spaces are data.
+                let closes = c == ']'
+                    && (0..level).all(|k| chars.get(i + 1 + k) == Some(&'='))
+                    && chars.get(i + 1 + level) == Some(&']');
+                if closes {
+                    collapsed.extend(&chars[i..i + level + 2]);
+                    i += level + 2;
+                    lua_long_level = None;
                 } else {
                     collapsed.push(c);
                     i += 1;
@@ -686,7 +767,20 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                     continue;
                 }
             }
-            if c == '/' && !css_lang && regex_can_start(&collapsed) {
+            if lua_lang && c == '[' {
+                let mut level = 0;
+                while chars.get(i + 1 + level) == Some(&'=') {
+                    level += 1;
+                }
+                if chars.get(i + 1 + level) == Some(&'[') {
+                    collapsed.extend(&chars[i..i + level + 2]);
+                    i += level + 2;
+                    lua_long_level = Some(level);
+                    last_space = false;
+                    continue;
+                }
+            }
+            if c == '/' && !css_lang && !dash_lang && regex_can_start(&collapsed) {
                 // Regex literal verbatim: its spaces are pattern.
                 let end = regex_end(&chars, i);
                 collapsed.extend(&chars[i..end]);
@@ -2079,6 +2173,27 @@ mod tests {
         assert_eq!(
             minify_code(scss, "scss"),
             "$x: url(http://a.test/b.png);\n.a { width: (100% / 3); }\n"
+        );
+    }
+
+    #[test]
+    fn minify_dash_comment_languages() {
+        // Lua/SQL/Haskell comment with `--`; Lua `//` is floor
+        // division and used to be truncated as a C comment.
+        // Long strings/comments and `--` inside strings are data.
+        let lua = "-- header\nlocal x = a // b -- floor div\nlocal s = \"-- not comment\"\nlocal t = [[keep  --  spaces\n\n  and lines]] -- tail\n--[[\nblock -- comment\n]]\nlocal u = [=[a]]b]=] -- tail\nprint(x) -- done\n";
+        assert_eq!(
+            minify_code(lua, "lua"),
+            "local x = a // b\nlocal s = \"-- not comment\"\nlocal t = [[keep  --  spaces\n\n  and lines]]\nlocal u = [=[a]]b]=]\nprint(x)\n"
+        );
+        let sql = "-- header\nSELECT '--x', a /* mid */ FROM t; -- done\nSELECT b FROM u;\n";
+        assert_eq!(
+            minify_code(sql, "sql"),
+            "SELECT '--x', a FROM t;\nSELECT b FROM u;\n"
+        );
+        assert_eq!(
+            minify_code("x = a // b -- note\ny = 1\n", "haskell"),
+            "x = a // b\ny = 1\n"
         );
     }
 

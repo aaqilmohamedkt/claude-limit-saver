@@ -475,6 +475,10 @@ fn lang_of(args: &[String], text: &str) -> String {
             "css" => Some("css"),
             "scss" => Some("scss"),
             "less" => Some("less"),
+            "lua" => Some("lua"),
+            "sql" => Some("sql"),
+            "hs" | "lhs" => Some("haskell"),
+            "elm" => Some("elm"),
             _ => None,
         };
         if let Some(lang) = by_name.or(by_ext) {

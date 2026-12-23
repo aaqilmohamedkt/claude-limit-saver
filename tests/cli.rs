@@ -685,6 +685,23 @@ fn code_keeps_rust_raw_strings_verbatim() {
 }
 
 #[test]
+fn code_strips_dash_comments_keeps_lua_division() {
+    // .lua infers lua: `--` comments go, `//` floor division stays.
+    let path = std::env::temp_dir().join("clsaver-dash-test.lua");
+    std::fs::write(&path, "-- header\nlocal x = a // b -- floor\n").unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "local x = a // b\n");
+    let out = run(
+        &["code", "--lang", "sql"],
+        b"-- header\nSELECT a FROM t; -- done\n",
+    );
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "SELECT a FROM t;\n");
+}
+
+#[test]
 fn code_keeps_css_urls_verbatim() {
     // url(http://…) used to truncate at the `//`; a .css file must
     // also infer the css language without --lang.
