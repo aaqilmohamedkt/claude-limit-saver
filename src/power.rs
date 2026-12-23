@@ -481,10 +481,16 @@ pub fn minify_code(code: &str, lang: &str) -> String {
         "lua" | "sql" | "haskell" | "hs" | "elm" | "pgsql" | "mysql"
     );
     let lua_lang = lang_lower == "lua";
+    // Haskell/Elm block comments are `{- ... -}` and nest; a
+    // `{-# ... #-}` pragma is compiler input, not a comment, and
+    // must be kept verbatim.
+    let brace_lang = matches!(lang_lower.as_str(), "haskell" | "hs" | "elm");
     let sql_lang = matches!(lang_lower.as_str(), "sql" | "pgsql" | "mysql");
     // Lua long bracket state: (is_comment, `=` level). Long strings
     // [[...]] are content; long comments --[[...]] are dropped.
     let mut in_lua_long: Option<(bool, usize)> = None;
+    let mut brace_depth = 0usize;
+    let mut in_pragma = false;
     let mut out_lines: Vec<String> = Vec::new();
     let mut in_block_comment = false;
     let mut in_triple_quote: Option<char> = None;
@@ -540,6 +546,29 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                     in_block_comment = false;
                     i += 2;
                 } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if brace_depth > 0 {
+                if c == '{' && next == Some('-') {
+                    brace_depth += 1;
+                    i += 2;
+                } else if c == '-' && next == Some('}') {
+                    brace_depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if in_pragma {
+                if c == '#' && next == Some('-') && bytes.get(i + 2) == Some(&'}') {
+                    s.extend(&bytes[i..i + 3]);
+                    i += 3;
+                    in_pragma = false;
+                } else {
+                    s.push(c);
                     i += 1;
                 }
                 continue;
@@ -614,6 +643,20 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                     i = end;
                     continue;
                 }
+            }
+            if brace_lang && c == '{' && next == Some('-') {
+                if bytes.get(i + 2) == Some(&'#') {
+                    s.extend(&bytes[i..i + 3]);
+                    i += 3;
+                    in_pragma = true;
+                } else {
+                    if !s.is_empty() && !s.ends_with(char::is_whitespace) {
+                        s.push(' ');
+                    }
+                    brace_depth = 1;
+                    i += 2;
+                }
+                continue;
             }
             if dash_lang && c == '-' && next == Some('-') {
                 // Lua --[[...]] / --[=[...]=] long comment spans lines;
@@ -2195,6 +2238,19 @@ mod tests {
             minify_code("x = a // b -- note\ny = 1\n", "haskell"),
             "x = a // b\ny = 1\n"
         );
+    }
+
+    #[test]
+    fn minify_haskell_brace_comments_keep_pragmas() {
+        // `{- ... -}` block comments (nested, multi-line) were kept,
+        // so commented Haskell saved nothing; `{-# ... #-}` pragmas
+        // are compiler input and `{-` inside a string is data.
+        let hs = "{-# LANGUAGE OverloadedStrings #-}\n{- header\n{- nested -} still comment -}\nx = 1 {- mid -} + 2\ny = \"{- not comment -}\" -- tail\nz = a{-tight-}b\n";
+        assert_eq!(
+            minify_code(hs, "haskell"),
+            "{-# LANGUAGE OverloadedStrings #-}\nx = 1 + 2\ny = \"{- not comment -}\"\nz = a b\n"
+        );
+        assert_eq!(minify_code("x = 1 {- c -} + 2\n", "elm"), "x = 1 + 2\n");
     }
 
     #[test]

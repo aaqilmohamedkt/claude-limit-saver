@@ -728,3 +728,21 @@ fn code_keeps_css_urls_verbatim() {
         "$x: url(//cdn.example.com/y.png);\n"
     );
 }
+
+#[test]
+fn code_strips_haskell_brace_comments_keeps_pragma() {
+    // .hs infers haskell: {- -} comments go, {-# #-} pragmas stay.
+    let path = std::env::temp_dir().join("clsaver-brace-test.hs");
+    std::fs::write(
+        &path,
+        "{-# LANGUAGE OverloadedStrings #-}\n{- block\ncomment -}\nx = 1 -- tail\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "{-# LANGUAGE OverloadedStrings #-}\nx = 1\n"
+    );
+}

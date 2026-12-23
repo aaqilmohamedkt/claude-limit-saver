@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- `clsaver code` now strips Haskell/Elm `{- ... -}` block comments (nested and multi-line, string-aware) while keeping `{-# ... #-}` pragmas verbatim; previously block comments were kept, so commented Haskell saved almost nothing.
 - `clsaver code` now handles Lua/SQL/Haskell/Elm `--` comments (string-aware; Lua long strings `[[...]]` kept verbatim, long comments `--[[...]]` dropped, SQL `/* */` still stripped) and `.lua`/`.sql`/`.hs`/`.elm` files infer their language. Previously Lua `a // b` floor division was mistaken for a C comment and truncated, corrupting the code, while real `--` comments were kept.
 - `clsaver code` now keeps CSS/SCSS/Less `url(...)` contents verbatim: an unquoted `url(http://…)` was mistaken for a `//` comment and truncated, corrupting the stylesheet. Plain CSS no longer treats `//` as a comment (SCSS/Less still strip real `//` comments), `calc()` division is not read as a regex literal, and `.css`/`.scss`/`.less` files infer their language from the extension.
 - `clsaver code` now keeps Rust raw strings (`r"…"`, `r#"…"#`, `br##"…"##`, `cr#"…"#`) verbatim, including multi-line ones: a `//` after an odd quote inside a raw string was mistaken for a comment and truncated the line, and blank lines / space runs inside multi-line raw strings were dropped or collapsed, corrupting the string. Rust lifetimes (`&'a str`) are no longer read as char-literal starts, so comments after them are stripped again; real comments after a raw string still go.
