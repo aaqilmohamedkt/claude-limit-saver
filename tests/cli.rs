@@ -1033,3 +1033,23 @@ fn code_keeps_multiline_interpolated_verbatim_holes_verbatim() {
         "var s = $@\"line one\nurl {dict[\"a // b\"]} end\";\nvar t = 1;\n"
     );
 }
+
+#[test]
+fn code_keeps_csharp_raw_interpolated_holes_verbatim() {
+    // .cs infers csharp: a raw string inside a $"""...""" hole
+    // must not close the outer body early and truncate at the
+    // // inside the hole (single-line, $$ and multi-line forms).
+    let path = std::env::temp_dir().join("clsaver-raw-interp-test.cs");
+    std::fs::write(
+        &path,
+        "var a = $\"\"\"url {dict[\"\"\"x // y\"\"\"]}  end\"\"\"; // drop\nvar b = $$\"\"\"url {{dict[\"\"\"x // y\"\"\"]}}  end\"\"\"; // drop\nvar c = $\"\"\"\n    url {dict[\"\"\"x // y\"\"\"]}  end\n    \"\"\"; // drop\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "var a = $\"\"\"url {dict[\"\"\"x // y\"\"\"]}  end\"\"\";\nvar b = $$\"\"\"url {{dict[\"\"\"x // y\"\"\"]}}  end\"\"\";\nvar c = $\"\"\"\n    url {dict[\"\"\"x // y\"\"\"]}  end\n    \"\"\";\n"
+    );
+}

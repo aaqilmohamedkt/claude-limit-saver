@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- `clsaver code` now scans interpolation holes as code inside C# interpolated raw strings (`$"""..."""`, `$$"""..."""` with `{{...}}` holes and literal single braces): a raw string inside a hole no longer closes the outer body at its first quote run, so the line is kept whole instead of being truncated at a `//` inside the hole (single-line and multi-line bodies). Plain raw strings stay literal.
 - `clsaver code` now scans `{...}` interpolation holes as code inside multi-line C#/F# `$@"..."` bodies: a nested string inside a hole on a later line no longer closes the body at its first quote, so a `//` inside the hole no longer truncates the line. Verbatim text (`""` escapes, `{{`/`}}`, space runs) is kept whole.
 - `clsaver code` now skips nested F# `(* ... *)` comments inside `$"..."`/`$@"..."` interpolation holes: a quote or `}` inside such a comment previously desynced the hole scan (the quote opened a phantom string), so the trailing `//` comment on the line survived minification. The string itself is kept whole either way.
 - `clsaver code` now scans `${...}` interpolation holes inside Kotlin/Scala/Dart triple-quoted strings as code: a triple-quoted string inside a hole no longer closes the outer body early, so `"""url ${dict["""x // y"""]} end"""` is kept whole instead of being truncated at the `//` inside the hole (single-line and multi-line bodies). Scala plain `"""..."""` stays literal and Dart raw triples have no holes.
