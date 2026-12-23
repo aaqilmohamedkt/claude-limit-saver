@@ -423,7 +423,7 @@ fn budget_command(args: &[String], cfg: &Config) {
         }
     };
     match action.as_str() {
-        "show" => print_budget(&load(&path), model),
+        "show" => write_output(args, cfg, &format_budget(&load(&path), model)),
         "record" => {
             let tokens = positionals(args)
                 .get(1)
@@ -438,12 +438,12 @@ fn budget_command(args: &[String], cfg: &Config) {
             }
             budget.record(tokens);
             save(&path, &budget);
-            print_budget(&budget, model);
+            write_output(args, cfg, &format_budget(&budget, model));
         }
         "reset" => {
             let budget = Budget::new(limit_flag.unwrap_or(200_000));
             save(&path, &budget);
-            print_budget(&budget, model);
+            write_output(args, cfg, &format_budget(&budget, model));
         }
         other => {
             eprintln!(
@@ -455,29 +455,34 @@ fn budget_command(args: &[String], cfg: &Config) {
     }
 }
 
-fn print_budget(budget: &Budget, model: Option<Model>) {
+fn format_budget(budget: &Budget, model: Option<Model>) -> String {
+    // Returned as text so `budget` can route through write_output:
+    // it used to ignore `-o`/`--copy`, print to stdout, write no
+    // file, and exit 0 (same bug fixed for estimate/analyze).
     let level = match budget.level() {
         BudgetLevel::Ok => "OK",
         BudgetLevel::Warning => "WARNING (>=70% — compress, fresh chats, cheaper model)",
         BudgetLevel::Danger => "DANGER (>=90% — summarize and switch chat/model)",
         BudgetLevel::Exceeded => "EXCEEDED",
     };
+    let mut out = String::new();
     if let Some(m) = model {
-        println!(
-            "Model: {} (context ~{} tokens, relative cost x{}, planning budget — Anthropic limits are not published exactly)",
+        out.push_str(&format!(
+            "Model: {} (context ~{} tokens, relative cost x{}, planning budget — Anthropic limits are not published exactly)\n",
             m.name(),
             m.context_tokens(),
             m.relative_cost()
-        );
+        ));
     }
-    println!(
-        "Budget: {} / {} tokens used ({:.1}%), {} remaining — {}",
+    out.push_str(&format!(
+        "Budget: {} / {} tokens used ({:.1}%), {} remaining — {}\n",
         budget.used_tokens,
         budget.limit_tokens,
         budget.percent_used(),
         budget.remaining(),
         level
-    );
+    ));
+    out
 }
 
 fn watch_command(args: &[String], cfg: &Config) {
@@ -784,7 +789,7 @@ fn main() {
                     });
                     println!("Wrote {}", path);
                 }
-                "show" => print!("{}", cfg.to_file_text()),
+                "show" => write_output(&rest, &cfg, &cfg.to_file_text()),
                 other => {
                     eprintln!("clsaver: unknown config action '{}' (init|show)", other);
                     exit(1);

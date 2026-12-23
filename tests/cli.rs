@@ -517,3 +517,46 @@ fn corrupt_budget_file_fails_loudly_and_is_not_overwritten() {
     assert!(out.status.success());
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn budget_and_config_show_honour_output_file() {
+    // budget/config show used to ignore `-o`: the report printed to
+    // stdout, no file was written, exit code 0.
+    let budget_file = std::env::temp_dir().join("clsaver-budget-out-state.txt");
+    let _ = std::fs::remove_file(&budget_file);
+    for (name, args, needle) in [
+        (
+            "budget",
+            vec![
+                "budget",
+                "record",
+                "10",
+                "--file",
+                budget_file.to_str().unwrap(),
+            ],
+            "Budget: 10 /",
+        ),
+        ("config", vec!["config", "show"], "mode ="),
+    ] {
+        let path = std::env::temp_dir().join(format!("clsaver-{name}-show-out-test.txt"));
+        let _ = std::fs::remove_file(&path);
+        let mut full = args.clone();
+        full.push("-o");
+        full.push(path.to_str().unwrap());
+        let out = run(&full, b"");
+        assert!(
+            out.status.success(),
+            "{name}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.stdout.is_empty(), "{name} printed to stdout despite -o");
+        let written = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("{name} did not write -o file: {e}"));
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            written.contains(needle),
+            "{name} file missing {needle}: {written}"
+        );
+    }
+    let _ = std::fs::remove_file(&budget_file);
+}
