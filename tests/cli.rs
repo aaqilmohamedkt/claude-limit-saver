@@ -1013,3 +1013,23 @@ fn code_keeps_fsharp_hole_paren_comments_verbatim() {
         "let a = $\"url {x (* } \" *) + y} end\"\nlet w = 1\n"
     );
 }
+
+#[test]
+fn code_keeps_multiline_interpolated_verbatim_holes_verbatim() {
+    // .cs infers csharp: a nested string inside a hole on a later
+    // line of a multi-line $@"..." body must not close the body
+    // early and truncate at the // inside the hole.
+    let path = std::env::temp_dir().join("clsaver-multiline-interp-verbatim-test.cs");
+    std::fs::write(
+        &path,
+        "var s = $@\"line one\nurl {dict[\"a // b\"]} end\"; // real\nvar t = 1;\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "var s = $@\"line one\nurl {dict[\"a // b\"]} end\";\nvar t = 1;\n"
+    );
+}

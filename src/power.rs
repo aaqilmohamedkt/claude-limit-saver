@@ -931,6 +931,68 @@ fn csharp_string_end(
     }
 }
 
+/// End (exclusive) of a C#/F# interpolation hole whose code starts
+/// at `start` (just past the opening `{`), or None if it does not
+/// close on this line. Nested strings/chars and comments inside
+/// the hole are skipped whole (see `csharp_interpolated_end`).
+fn csharp_hole_end(chars: &[char], start: usize, fsharp: bool) -> Option<usize> {
+    // Interpolation hole: scan code to its matching `}`.
+    let mut depth = 1usize;
+    let mut j = start;
+    while j < chars.len() && depth > 0 {
+        if let Some((kind, open_len, quotes)) = csharp_string_open(chars, j) {
+            j = csharp_string_end(chars, j + open_len, kind, quotes, fsharp)?;
+        } else if chars[j] == '"' {
+            j = csharp_string_end(chars, j + 1, 3, 0, fsharp)?;
+        } else if chars[j] == '\'' {
+            j = csharp_string_end(chars, j + 1, 4, 0, fsharp)?;
+        } else if fsharp
+            && chars[j] == '('
+            && chars.get(j + 1) == Some(&'*')
+            && chars.get(j + 2) != Some(&')')
+        {
+            // Nested F# `(* ... *)` comment inside the
+            // hole: skip whole so a quote/`}` inside
+            // cannot desync the hole scan.
+            let mut comment_depth = 1usize;
+            j += 2;
+            while j < chars.len() && comment_depth > 0 {
+                if chars[j] == '(' && chars.get(j + 1) == Some(&'*') {
+                    comment_depth += 1;
+                    j += 2;
+                } else if chars[j] == '*' && chars.get(j + 1) == Some(&')') {
+                    comment_depth -= 1;
+                    j += 2;
+                } else {
+                    j += 1;
+                }
+            }
+            if comment_depth > 0 {
+                return None;
+            }
+        } else if chars[j] == '/' && chars.get(j + 1) == Some(&'*') {
+            let mut k = j + 2;
+            while k + 1 < chars.len() && !(chars[k] == '*' && chars[k + 1] == '/') {
+                k += 1;
+            }
+            j = (k + 2).min(chars.len());
+        } else if chars[j] == '/' && chars.get(j + 1) == Some(&'/') {
+            return None;
+        } else {
+            match chars[j] {
+                '{' => depth += 1,
+                '}' => depth -= 1,
+                _ => {}
+            }
+            j += 1;
+        }
+    }
+    if depth > 0 {
+        return None;
+    }
+    Some(j)
+}
+
 /// End (exclusive) of a C#/F# interpolated string whose text starts
 /// at `start` (just past the opener), or None if it does not close
 /// on this line. Holes `{...}` are scanned as code: nested
@@ -958,60 +1020,7 @@ fn csharp_interpolated_end(
             '{' if chars.get(j + 1) == Some(&'{') => j += 2,
             '}' if chars.get(j + 1) == Some(&'}') => j += 2,
             '{' => {
-                // Interpolation hole: scan code to its matching `}`.
-                let mut depth = 1usize;
-                j += 1;
-                while j < chars.len() && depth > 0 {
-                    if let Some((kind, open_len, quotes)) = csharp_string_open(chars, j) {
-                        j = csharp_string_end(chars, j + open_len, kind, quotes, fsharp)?;
-                    } else if chars[j] == '"' {
-                        j = csharp_string_end(chars, j + 1, 3, 0, fsharp)?;
-                    } else if chars[j] == '\'' {
-                        j = csharp_string_end(chars, j + 1, 4, 0, fsharp)?;
-                    } else if fsharp
-                        && chars[j] == '('
-                        && chars.get(j + 1) == Some(&'*')
-                        && chars.get(j + 2) != Some(&')')
-                    {
-                        // Nested F# `(* ... *)` comment inside the
-                        // hole: skip whole so a quote/`}` inside
-                        // cannot desync the hole scan.
-                        let mut comment_depth = 1usize;
-                        j += 2;
-                        while j < chars.len() && comment_depth > 0 {
-                            if chars[j] == '(' && chars.get(j + 1) == Some(&'*') {
-                                comment_depth += 1;
-                                j += 2;
-                            } else if chars[j] == '*' && chars.get(j + 1) == Some(&')') {
-                                comment_depth -= 1;
-                                j += 2;
-                            } else {
-                                j += 1;
-                            }
-                        }
-                        if comment_depth > 0 {
-                            return None;
-                        }
-                    } else if chars[j] == '/' && chars.get(j + 1) == Some(&'*') {
-                        let mut k = j + 2;
-                        while k + 1 < chars.len() && !(chars[k] == '*' && chars[k + 1] == '/') {
-                            k += 1;
-                        }
-                        j = (k + 2).min(chars.len());
-                    } else if chars[j] == '/' && chars.get(j + 1) == Some(&'/') {
-                        return None;
-                    } else {
-                        match chars[j] {
-                            '{' => depth += 1,
-                            '}' => depth -= 1,
-                            _ => {}
-                        }
-                        j += 1;
-                    }
-                }
-                if depth > 0 {
-                    return None;
-                }
+                j = csharp_hole_end(chars, j + 1, fsharp)?;
             }
             _ => j += 1,
         }
@@ -1159,6 +1168,8 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     let mut paren_depth = 0usize;
     let mut in_quoted: Option<String> = None;
     let mut in_verbatim = false;
+    // Multi-line interpolated verbatim body; Some(fsharp).
+    let mut in_interp_verbatim: Option<bool> = None;
     let mut in_triple_fs = false;
     let mut in_cs_raw: Option<usize> = None;
     // (quote, escapes, interpolates `${...}` holes)
@@ -1226,6 +1237,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
         let started_in_markup_raw = in_cdata || in_raw_text.is_some();
         let started_in_quoted = in_quoted.is_some();
         let started_in_fs_string = in_verbatim
+            || in_interp_verbatim.is_some()
             || in_triple_fs
             || in_cs_raw.is_some()
             || in_text_block.is_some()
@@ -1302,6 +1314,33 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 } else {
                     s.push(c);
                     i += 1;
+                }
+                continue;
+            }
+            if let Some(fsharp) = in_interp_verbatim {
+                // Multi-line interpolated verbatim body: text is
+                // verbatim (`""` escape, `{{`/`}}` literal), but a
+                // `{...}` hole is code — a nested string inside
+                // one must not close the body at its first quote,
+                // or a `//` inside the hole truncates the line.
+                // A hole that does not close on this line copies
+                // the rest of the line and stays in this state.
+                if c == '{' && next == Some('{') || c == '}' && next == Some('}') {
+                    s.extend(&bytes[i..i + 2]);
+                    i += 2;
+                } else if c == '{' {
+                    let end = csharp_hole_end(&bytes, i + 1, fsharp).unwrap_or(bytes.len());
+                    s.extend(&bytes[i..end]);
+                    i = end;
+                } else if c == '"' && next == Some('"') {
+                    s.extend(&bytes[i..i + 2]);
+                    i += 2;
+                } else {
+                    s.push(c);
+                    i += 1;
+                    if c == '"' {
+                        in_interp_verbatim = None;
+                    }
                 }
                 continue;
             }
@@ -1596,7 +1635,9 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                     }
                     s.extend(&bytes[i..i + open_len]);
                     i += open_len;
-                    if verbatim_open {
+                    if verbatim_open && open_len == 3 {
+                        in_interp_verbatim = Some(true);
+                    } else if verbatim_open {
                         in_verbatim = true;
                     } else {
                         in_triple_fs = true;
@@ -1752,7 +1793,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                         if kind == 5 {
                             s.extend(&bytes[i..i + open_len]);
                             i += open_len;
-                            in_verbatim = true;
+                            in_interp_verbatim = Some(false);
                             continue;
                         }
                     } else {
@@ -1995,6 +2036,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 || in_raw_text.is_some()
                 || in_quoted.is_some()
                 || in_verbatim
+                || in_interp_verbatim.is_some()
                 || in_triple_fs
                 || in_cs_raw.is_some()
                 || in_text_block.is_some()
@@ -2013,6 +2055,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             || in_raw_text.is_some()
             || in_quoted.is_some()
             || in_verbatim
+            || in_interp_verbatim.is_some()
             || in_triple_fs
             || in_cs_raw.is_some()
             || in_text_block.is_some()
@@ -2493,6 +2536,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             || in_raw_text.is_some()
             || in_quoted.is_some()
             || in_verbatim
+            || in_interp_verbatim.is_some()
             || in_triple_fs
             || in_cs_raw.is_some()
             || in_text_block.is_some()
@@ -4092,6 +4136,26 @@ mod tests {
         assert_eq!(
             minify_code(fs, "fsharp"),
             "let a = $\"url {x (* } \" *) + y} end\"\nlet b = $\"url {x (* outer (* inner \" *) still } *) + y} end\"\nlet c = $@\"path {x (* \"q\" *) + y}  spaced   inside\"\nlet d = $\"url {f \"*) // x\"} end\"\nlet w = 1\n"
+        );
+    }
+
+    #[test]
+    fn minify_multiline_interpolated_verbatim_holes_keep_nested_strings() {
+        // A multi-line C#/F# $@"..." body fell back to the plain
+        // verbatim state, so a nested string inside a hole on a
+        // later line closed the body at its first quote and a
+        // `//` inside the hole truncated the line. Holes are now
+        // scanned as code in the multi-line state too; verbatim
+        // text keeps `""` escapes, `{{`/`}}` and space runs.
+        let cs = "// header\nvar s = $@\"line one\nurl {dict[\"a // b\"]} end\"; // real\nvar t = 1; // tail\n";
+        assert_eq!(
+            minify_code(cs, "csharp"),
+            "var s = $@\"line one\nurl {dict[\"a // b\"]} end\";\nvar t = 1;\n"
+        );
+        let fs = "let s = $@\"line one  spaced   inside\nsay \"\"hi\"\" {{x}} {dict[\"a // b\"]} end\" // real\nlet w = 1 // tail\n";
+        assert_eq!(
+            minify_code(fs, "fsharp"),
+            "let s = $@\"line one  spaced   inside\nsay \"\"hi\"\" {{x}} {dict[\"a // b\"]} end\"\nlet w = 1\n"
         );
     }
 
