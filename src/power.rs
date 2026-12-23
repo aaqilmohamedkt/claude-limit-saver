@@ -361,9 +361,19 @@ pub fn minify_code(code: &str, lang: &str) -> String {
         lang.to_ascii_lowercase().as_str(),
         "python" | "py" | "julia"
     );
+    // Backtick strings span lines in JS/TS (template literals) and Go
+    // (raw strings); their contents are data, never comments or blank
+    // lines to drop. Go raw strings have no escapes.
+    let lang_lower = lang.to_ascii_lowercase();
+    let template_lang = matches!(
+        lang_lower.as_str(),
+        "javascript" | "typescript" | "js" | "ts" | "jsx" | "tsx" | "mjs" | "cjs" | "go" | "golang"
+    );
+    let go_raw = matches!(lang_lower.as_str(), "go" | "golang");
     let mut out_lines: Vec<String> = Vec::new();
     let mut in_block_comment = false;
     let mut in_triple_quote: Option<char> = None;
+    let mut in_template = false;
     for raw in code.lines() {
         let line = raw.trim_end();
         if hash_lang {
@@ -391,11 +401,19 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             out_lines.push(stripped);
             continue;
         }
-        // String-aware comment strip for C-like languages.
-        let bytes: Vec<char> = line.chars().collect();
+        // String-aware comment strip for C-like languages. A line
+        // that starts inside a template/raw string is string content
+        // until the closing backtick: keep it verbatim (trailing
+        // space included), so use the raw line, not the trimmed one.
+        let started_in_template = in_template;
+        let bytes: Vec<char> = if started_in_template {
+            raw.chars().collect()
+        } else {
+            line.chars().collect()
+        };
         let mut s = String::new();
         let mut i = 0;
-        let mut quote: Option<char> = None;
+        let mut quote: Option<char> = if started_in_template { Some('`') } else { None };
         while i < bytes.len() {
             let c = bytes[i];
             let next = bytes.get(i + 1).copied();
@@ -410,7 +428,9 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             }
             if let Some(q) = quote {
                 s.push(c);
-                if c == '\\' {
+                // Go raw strings have no escapes: a backslash before
+                // the closing backtick is literal content.
+                if c == '\\' && !(go_raw && q == '`') {
                     if let Some(n) = next {
                         s.push(n);
                         i += 2;
@@ -449,7 +469,23 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             s.push(c);
             i += 1;
         }
-        let trimmed_end = s.trim_end().to_string();
+        in_template = template_lang && quote == Some('`');
+        if started_in_template {
+            // String content: no blank-line dropping, no space
+            // collapsing. Trailing space is content while the
+            // template is still open at end of line.
+            if in_template {
+                out_lines.push(s);
+            } else {
+                out_lines.push(s.trim_end().to_string());
+            }
+            continue;
+        }
+        let trimmed_end = if in_template {
+            s.clone()
+        } else {
+            s.trim_end().to_string()
+        };
         if trimmed_end.trim().is_empty() {
             continue;
         }
@@ -500,7 +536,12 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             }
             i += 1;
         }
-        out_lines.push(format!("{}{}", indent, collapsed.trim_end()));
+        // Trailing space inside a still-open template is content.
+        if in_template {
+            out_lines.push(format!("{}{}", indent, collapsed));
+        } else {
+            out_lines.push(format!("{}{}", indent, collapsed.trim_end()));
+        }
     }
     if out_lines.is_empty() {
         return String::new();
@@ -1784,6 +1825,24 @@ mod tests {
             out,
             "const re = /https?:\\/\\//;\nconst sp = /a  b[/\"]/g;\nlet q = total / count;\nif (/^a+$/.test(s)) { go(); }\nreturn /x\\/y/.test(s);\n"
         );
+    }
+
+    #[test]
+    fn minify_js_template_literals_span_lines_verbatim() {
+        // Template contents are data: a `//` line, blank lines and
+        // space runs inside a multi-line template used to be dropped
+        // or collapsed, corrupting the string. Real comments after
+        // the closing backtick must still go.
+        let code = "const msg = `hello\n// not a comment\n\n  indented   spaces\nworld`; // real\nconst x = 1; // gone\n";
+        let out = minify_code(code, "javascript");
+        assert_eq!(
+            out,
+            "const msg = `hello\n// not a comment\n\n  indented   spaces\nworld`;\nconst x = 1;\n"
+        );
+        // Go raw strings: same, and a backslash does not escape the
+        // closing backtick.
+        let go = "s := `a\n// raw\nb\\`\nt := 1 // gone\n";
+        assert_eq!(minify_code(go, "go"), "s := `a\n// raw\nb\\`\nt := 1\n");
     }
 
     #[test]

@@ -638,3 +638,18 @@ fn code_strips_trailing_hash_and_keeps_js_regex() {
         "const re = /https?:\\/\\//;\n"
     );
 }
+
+#[test]
+fn code_keeps_multiline_js_template_verbatim() {
+    // A `//` line inside a template literal is string content, not a
+    // comment; it used to be dropped, corrupting the string.
+    let out = run(
+        &["code", "--lang", "javascript"],
+        b"const msg = `hello\n// not a comment\nworld`; // real\n",
+    );
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "const msg = `hello\n// not a comment\nworld`;\n"
+    );
+}
