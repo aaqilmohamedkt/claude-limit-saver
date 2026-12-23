@@ -955,6 +955,26 @@ fn code_keeps_dollar_interpolation_holes_verbatim() {
 }
 
 #[test]
+fn code_keeps_triple_interpolation_holes_verbatim() {
+    // .kt infers kotlin: a triple-quoted string inside a
+    // `${...}` hole must not close the outer triple-quoted
+    // body, so a `//` inside the hole is not a comment.
+    let path = std::env::temp_dir().join("clsaver-kotlin-triple-interp-test.kt");
+    std::fs::write(
+        &path,
+        "val s = \"\"\"url ${dict[\"\"\"x // y\"\"\"]} end\"\"\" // real\nval w = 1\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "val s = \"\"\"url ${dict[\"\"\"x // y\"\"\"]} end\"\"\"\nval w = 1\n"
+    );
+}
+
+#[test]
 fn code_keeps_interpolated_verbatim_holes_verbatim() {
     // .cs infers csharp: a nested string inside a $@"..." hole
     // must not end the verbatim body, so a `//` inside the hole

@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- `clsaver code` now scans `${...}` interpolation holes inside Kotlin/Scala/Dart triple-quoted strings as code: a triple-quoted string inside a hole no longer closes the outer body early, so `"""url ${dict["""x // y"""]} end"""` is kept whole instead of being truncated at the `//` inside the hole (single-line and multi-line bodies). Scala plain `"""..."""` stays literal and Dart raw triples have no holes.
 - `clsaver code` now scans C#/F# interpolated verbatim `$@"..."`/`@$"...` holes (and F# `$"..."` holes) as code: a nested string inside a hole no longer ends the verbatim body early, so `$@"url {dict["a // b"]} end"` is kept whole instead of being truncated at the `//` inside the hole. Verbatim text keeps `""` escapes and literal backslashes.
 - `clsaver code` now scans Kotlin/Scala/Dart `${...}` string interpolation holes as code: a nested string inside a hole no longer ends the outer string early, so `"url ${dict["a // b"]} end"` is kept whole instead of being truncated at the `//` inside the hole. Dart raw strings (`r'...'`) are literal, with no holes or escapes.
 - `clsaver code` now scans Swift string interpolation holes (`\(...)`, and `\#(...)` in raw strings) as code: a nested string inside a hole no longer ends the outer string early, so `"url \(dict["a // b"]) end"` is kept whole instead of being truncated at the `//` inside the hole. A bare `\(` in a raw string stays literal text.

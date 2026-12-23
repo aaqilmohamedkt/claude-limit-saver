@@ -595,17 +595,37 @@ fn dollar_string_end(chars: &[char], start: usize, quote: char, kind: u8) -> Opt
 fn dollar_triple_end(chars: &[char], start: usize, quote: char, kind: u8) -> Option<usize> {
     let mut j = start;
     while j < chars.len() {
-        if chars[j] == quote && chars.get(j + 1) == Some(&quote) && chars.get(j + 2) == Some(&quote)
+        // Dart (non-raw) triple bodies honour backslash escapes,
+        // so `\'''` is content, not a close; Kotlin/Scala raw
+        // bodies do not. `$$` is a literal dollar in Scala.
+        if kind == 2 && chars[j] == '\\' {
+            j += 2;
+        } else if chars[j] == quote
+            && chars.get(j + 1) == Some(&quote)
+            && chars.get(j + 2) == Some(&quote)
         {
             return Some(j + 3);
-        }
-        if chars[j] == '$' && chars.get(j + 1) == Some(&'{') {
+        } else if chars[j] == '$' && chars.get(j + 1) == Some(&'{') {
             j = dollar_hole_end(chars, j + 2, kind)?;
+        } else if kind == 1 && chars[j] == '$' && chars.get(j + 1) == Some(&'$') {
+            j += 2;
         } else {
             j += 1;
         }
     }
     None
+}
+
+/// Does a triple-quoted body interpolate `${...}` holes? Kotlin
+/// and Dart (non-raw) always do; Scala only with an interpolator
+/// identifier glued to the opener (`s"""..."""`), a plain
+/// `"""..."""` body is literal.
+fn dollar_triple_interpolated(prev: &str, kind: u8) -> bool {
+    kind != 1
+        || prev
+            .chars()
+            .last()
+            .is_some_and(|p| p.is_ascii_alphanumeric() || p == '_')
 }
 
 /// End (exclusive) of a `${...}` interpolation hole starting
@@ -1103,7 +1123,8 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     let mut in_verbatim = false;
     let mut in_triple_fs = false;
     let mut in_cs_raw: Option<usize> = None;
-    let mut in_text_block: Option<(char, bool)> = None;
+    // (quote, escapes, interpolates `${...}` holes)
+    let mut in_text_block: Option<(char, bool, bool)> = None;
     let mut in_swift_raw: Option<(usize, bool)> = None;
     let mut in_swift_regex: Option<usize> = None;
     let mut in_pragma = false;
@@ -1292,10 +1313,28 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 }
                 continue;
             }
-            if let Some((q, escapes)) = in_text_block {
+            if let Some((q, escapes, interpolated)) = in_text_block {
                 // Text-block content verbatim until the closing
                 // triple quote; an escaped quote (where the
                 // language has escapes) is content, not a close.
+                // A `${...}` hole is code: a triple-quoted string
+                // inside one must not close the outer body, or
+                // the `//` after it truncates the line.
+                if interpolated && dollar_kind == Some(1) && c == '$' && next == Some('$') {
+                    // Scala `$$` is a literal dollar, no hole.
+                    s.extend(&bytes[i..i + 2]);
+                    i += 2;
+                    continue;
+                }
+                if interpolated && c == '$' && next == Some('{') {
+                    if let Some(end) =
+                        dollar_kind.and_then(|kind| dollar_hole_end(&bytes, i + 2, kind))
+                    {
+                        s.extend(&bytes[i..end]);
+                        i = end;
+                        continue;
+                    }
+                }
                 if escapes && c == '\\' {
                     s.push(c);
                     if let Some(n) = next {
@@ -1631,9 +1670,26 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                     } else {
                         (3, c, text_block_escapes)
                     };
+                    // Interpolated triple body: copy whole if it
+                    // closes on this line so a triple-quoted
+                    // string inside a `${...}` hole does not
+                    // close the outer body early (the `//` after
+                    // it then truncated the line). Otherwise the
+                    // state branch scans holes line by line.
+                    let interpolated = !dart_raw
+                        && dollar_kind.is_some_and(|kind| dollar_triple_interpolated(&s, kind));
+                    if interpolated {
+                        if let Some(end) =
+                            dollar_kind.and_then(|kind| dollar_triple_end(&bytes, i + 3, c, kind))
+                        {
+                            s.extend(&bytes[i..end]);
+                            i = end;
+                            continue;
+                        }
+                    }
                     s.extend(&bytes[i..i + open_len]);
                     i += open_len;
-                    in_text_block = Some((q, escapes));
+                    in_text_block = Some((q, escapes, interpolated));
                     continue;
                 }
             }
@@ -2170,6 +2226,21 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                     } else {
                         (3, c, text_block_escapes)
                     };
+                    // Interpolated triple body: holes are code, a
+                    // triple-quoted string inside one must not
+                    // end the body (and its spaces) early.
+                    let interpolated = !dart_raw
+                        && dollar_kind
+                            .is_some_and(|kind| dollar_triple_interpolated(&collapsed, kind));
+                    if interpolated {
+                        let end = dollar_kind
+                            .and_then(|kind| dollar_triple_end(&chars, i + 3, c, kind))
+                            .unwrap_or(chars.len());
+                        collapsed.extend(&chars[i..end]);
+                        last_space = false;
+                        i = end;
+                        continue;
+                    }
                     let mut end = i + open_len;
                     while end < chars.len() {
                         if escapes && chars[end] == '\\' {
@@ -3921,6 +3992,31 @@ mod tests {
         assert_eq!(
             minify_code(dart, "dart"),
             "var s = 'url ${dict['a // b']} end';\nvar t = \"x ${foo('y // z')}  spaced   inside\";\nvar u = r'raw ${literal} \\';\nvar w = 1;\n"
+        );
+    }
+
+    #[test]
+    fn minify_triple_interpolation_holes_keep_nested_triples() {
+        // A triple-quoted string inside a `${...}` hole closed
+        // the outer triple-quoted body at its first `"""`, so
+        // the `//` inside the hole truncated the line. Holes
+        // are scanned as code in triple bodies too (single-line
+        // and multi-line); Scala plain `"""..."""` stays literal
+        // and Dart raw triples have no holes.
+        let kotlin = "// header\nval s = \"\"\"url ${dict[\"\"\"x // y\"\"\"]} end\"\"\" // real\nval t = \"\"\"\nurl ${dict[\"\"\"x // y\"\"\"]}   end\n\"\"\" // real\nval w = 1 // tail\n";
+        assert_eq!(
+            minify_code(kotlin, "kotlin"),
+            "val s = \"\"\"url ${dict[\"\"\"x // y\"\"\"]} end\"\"\"\nval t = \"\"\"\nurl ${dict[\"\"\"x // y\"\"\"]}   end\n\"\"\"\nval w = 1\n"
+        );
+        let scala = "val s = s\"\"\"url ${dict(\"\"\"x // y\"\"\")} end\"\"\" // real\nval t = \"\"\"plain ${literal} // keep\"\"\" // real\nval w = 1 // tail\n";
+        assert_eq!(
+            minify_code(scala, "scala"),
+            "val s = s\"\"\"url ${dict(\"\"\"x // y\"\"\")} end\"\"\"\nval t = \"\"\"plain ${literal} // keep\"\"\"\nval w = 1\n"
+        );
+        let dart = "var s = '''url ${dict['''x // y''']} end'''; // real\nvar t = r'''raw ${literal} // keep'''; // real\nvar w = 1; // tail\n";
+        assert_eq!(
+            minify_code(dart, "dart"),
+            "var s = '''url ${dict['''x // y''']} end''';\nvar t = r'''raw ${literal} // keep''';\nvar w = 1;\n"
         );
     }
 
