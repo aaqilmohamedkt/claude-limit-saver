@@ -425,7 +425,7 @@ pub fn dedup_logs(text: &str) -> String {
             flush(&mut order, &counts, &example, &mut out);
             counts.clear();
             example.clear();
-            out.extend(frames.drain(..));
+            out.append(&mut frames);
             if frame_omitted > 0 {
                 out.push(format!("  ... {} more stack frames omitted", frame_omitted));
                 frame_omitted = 0;
@@ -1095,19 +1095,19 @@ pub fn diff_context(old: &str, new: &str, context: usize) -> String {
                 context.min(run - before)
             };
             if run > before + after {
-                for k in start..start + before {
-                    out.push_str(&format!("  {}\n", ops[k].1));
+                for op in &ops[start..start + before] {
+                    out.push_str(&format!("  {}\n", op.1));
                 }
                 out.push_str(&format!(
                     "  ... {} unchanged lines omitted ...\n",
                     run - before - after
                 ));
-                for k in i - after..i {
-                    out.push_str(&format!("  {}\n", ops[k].1));
+                for op in &ops[i - after..i] {
+                    out.push_str(&format!("  {}\n", op.1));
                 }
             } else {
-                for k in start..i {
-                    out.push_str(&format!("  {}\n", ops[k].1));
+                for op in &ops[start..i] {
+                    out.push_str(&format!("  {}\n", op.1));
                 }
             }
         } else {
