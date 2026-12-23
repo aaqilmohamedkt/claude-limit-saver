@@ -551,6 +551,13 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     // `'a` is a type variable (not a char literal), and quoted
     // strings `{id|...|id}` are content verbatim across lines.
     let paren_lang = matches!(lang_lower.as_str(), "ocaml" | "ml" | "mli");
+    // F# shares OCaml's nested `(* ... *)` comments but also has
+    // `//` line comments, no `/* */`/regex literals, `'T` type
+    // variables, and verbatim `@"..."` / triple-quoted `"""..."""`
+    // strings whose bodies span lines verbatim (`""` is an escaped
+    // quote in a verbatim string; backslashes are literal).
+    let fsharp_lang = matches!(lang_lower.as_str(), "fsharp" | "fs" | "fsx" | "fsi");
+    let paren_comment_lang = paren_lang || fsharp_lang;
     let mut in_html_comment = false;
     let mut in_cdata = false;
     let mut in_raw_text: Option<&'static str> = None;
@@ -564,6 +571,8 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     let mut brace_depth = 0usize;
     let mut paren_depth = 0usize;
     let mut in_quoted: Option<String> = None;
+    let mut in_verbatim = false;
+    let mut in_triple_fs = false;
     let mut in_pragma = false;
     let mut out_lines: Vec<String> = Vec::new();
     let mut in_block_comment = false;
@@ -624,6 +633,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
         let started_in_lua_string = matches!(in_lua_long, Some((false, _)));
         let started_in_markup_raw = in_cdata || in_raw_text.is_some();
         let started_in_quoted = in_quoted.is_some();
+        let started_in_fs_string = in_verbatim || in_triple_fs;
         let line_start_in_tag = in_tag;
         let line_start_markup_quote = markup_quote;
         let bytes: Vec<char> = if started_in_template
@@ -631,6 +641,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             || started_in_lua_string
             || started_in_markup_raw
             || started_in_quoted
+            || started_in_fs_string
         {
             raw.chars().collect()
         } else {
@@ -688,6 +699,36 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                     s.extend(&close);
                     i += close.len();
                     in_quoted = None;
+                } else {
+                    s.push(c);
+                    i += 1;
+                }
+                continue;
+            }
+            if in_verbatim {
+                // Verbatim string content verbatim: `""` is an
+                // escaped quote, a lone `"` closes, backslashes and
+                // `//`/`(*` inside are literal text.
+                s.push(c);
+                if c == '"' {
+                    if next == Some('"') {
+                        s.push('"');
+                        i += 2;
+                    } else {
+                        in_verbatim = false;
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            if in_triple_fs {
+                // Triple-quoted string content verbatim until `"""`.
+                if c == '"' && next == Some('"') && bytes.get(i + 2) == Some(&'"') {
+                    s.extend(&bytes[i..i + 3]);
+                    i += 3;
+                    in_triple_fs = false;
                 } else {
                     s.push(c);
                     i += 1;
@@ -819,15 +860,54 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                     continue;
                 }
             }
-            if paren_lang {
-                if c == '(' && next == Some('*') && bytes.get(i + 2) != Some(&')') {
-                    if !s.is_empty() && !s.ends_with(char::is_whitespace) {
-                        s.push(' ');
+            if paren_comment_lang && c == '(' && next == Some('*') && bytes.get(i + 2) != Some(&')')
+            {
+                if !s.is_empty() && !s.ends_with(char::is_whitespace) {
+                    s.push(' ');
+                }
+                paren_depth = 1;
+                i += 2;
+                continue;
+            }
+            if fsharp_lang {
+                // Verbatim / triple-quoted string openers, including
+                // interpolated $@"...", @$"..." and $"""..."""
+                // forms; the state branches above copy the body.
+                let verbatim_open = (c == '@' && next == Some('"'))
+                    || ((c == '$' && next == Some('@')) || (c == '@' && next == Some('$')))
+                        && bytes.get(i + 2) == Some(&'"');
+                let triple_open = (c == '"' && next == Some('"') && bytes.get(i + 2) == Some(&'"'))
+                    || (c == '$'
+                        && next == Some('"')
+                        && bytes.get(i + 2) == Some(&'"')
+                        && bytes.get(i + 3) == Some(&'"'));
+                if verbatim_open || triple_open {
+                    let open_len = if c == '@' && next == Some('"') {
+                        2
+                    } else if triple_open && c == '"' {
+                        3
+                    } else if triple_open {
+                        4
+                    } else {
+                        3
+                    };
+                    s.extend(&bytes[i..i + open_len]);
+                    i += open_len;
+                    if verbatim_open {
+                        in_verbatim = true;
+                    } else {
+                        in_triple_fs = true;
                     }
-                    paren_depth = 1;
-                    i += 2;
                     continue;
                 }
+                if c == '\'' && rust_lifetime(&bytes, i) {
+                    // Type variable 'T, not a char literal.
+                    s.push(c);
+                    i += 1;
+                    continue;
+                }
+            }
+            if paren_lang {
                 if c == '{' {
                     // Quoted string `{id|...|id}` (id may be empty).
                     let mut j = i + 1;
@@ -991,7 +1071,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 && next == Some('*')
                 && (!dash_lang || sql_lang)
                 && !markup_lang
-                && !paren_lang
+                && !paren_comment_lang
             {
                 // A block comment is a token separator: removing it
                 // must not glue the surrounding tokens together
@@ -1010,7 +1090,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 && !dash_lang
                 && !php_lang
                 && !markup_lang
-                && !paren_lang
+                && !paren_comment_lang
                 && regex_can_start(&s)
             {
                 // Regex literal: copy verbatim so a `//` or quote
@@ -1033,6 +1113,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             || started_in_lua_string
             || started_in_markup_raw
             || started_in_quoted
+            || started_in_fs_string
         {
             // String content: no blank-line dropping, no space
             // collapsing. Trailing space is content while the
@@ -1043,6 +1124,8 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 || in_cdata
                 || in_raw_text.is_some()
                 || in_quoted.is_some()
+                || in_verbatim
+                || in_triple_fs
             {
                 out_lines.push(s);
             } else {
@@ -1055,6 +1138,8 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             || in_cdata
             || in_raw_text.is_some()
             || in_quoted.is_some()
+            || in_verbatim
+            || in_triple_fs
         {
             s.clone()
         } else {
@@ -1192,6 +1277,65 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 i += 1;
                 continue;
             }
+            if fsharp_lang {
+                // Verbatim / triple-quoted string on this line:
+                // spaces inside are content, not formatting.
+                let verbatim_open = (c == '@' && chars.get(i + 1) == Some(&'"'))
+                    || (((c == '$' && chars.get(i + 1) == Some(&'@'))
+                        || (c == '@' && chars.get(i + 1) == Some(&'$')))
+                        && chars.get(i + 2) == Some(&'"'));
+                let triple_open =
+                    (c == '"' && chars.get(i + 1) == Some(&'"') && chars.get(i + 2) == Some(&'"'))
+                        || (c == '$'
+                            && chars.get(i + 1) == Some(&'"')
+                            && chars.get(i + 2) == Some(&'"')
+                            && chars.get(i + 3) == Some(&'"'));
+                if verbatim_open || triple_open {
+                    let open_len = if c == '@' && chars.get(i + 1) == Some(&'"') {
+                        2
+                    } else if triple_open && c == '"' {
+                        3
+                    } else if triple_open {
+                        4
+                    } else {
+                        3
+                    };
+                    let mut end = i + open_len;
+                    if verbatim_open {
+                        while end < chars.len() {
+                            if chars[end] == '"' {
+                                if chars.get(end + 1) == Some(&'"') {
+                                    end += 2;
+                                } else {
+                                    end += 1;
+                                    break;
+                                }
+                            } else {
+                                end += 1;
+                            }
+                        }
+                    } else {
+                        while end < chars.len()
+                            && !(chars[end] == '"'
+                                && chars.get(end + 1) == Some(&'"')
+                                && chars.get(end + 2) == Some(&'"'))
+                        {
+                            end += 1;
+                        }
+                        end = (end + 3).min(chars.len());
+                    }
+                    collapsed.extend(&chars[i..end]);
+                    last_space = false;
+                    i = end;
+                    continue;
+                }
+                if c == '\'' && rust_lifetime(&chars, i) {
+                    collapsed.push(c);
+                    last_space = false;
+                    i += 1;
+                    continue;
+                }
+            }
             if css_lang {
                 if let Some(end) = css_url_end(&chars, i, collapsed.chars().last()) {
                     // URL contents verbatim: spaces in a data URI
@@ -1220,7 +1364,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 && !dash_lang
                 && !php_lang
                 && !markup_lang
-                && !paren_lang
+                && !paren_comment_lang
                 && regex_can_start(&collapsed)
             {
                 // Regex literal verbatim: its spaces are pattern.
@@ -1285,6 +1429,8 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             || in_cdata
             || in_raw_text.is_some()
             || in_quoted.is_some()
+            || in_verbatim
+            || in_triple_fs
         {
             out_lines.push(format!("{}{}", indent, collapsed));
         } else {
@@ -2684,6 +2830,21 @@ mod tests {
         assert_eq!(
             minify_code(ml, "ocaml"),
             "let inc x = x + 1\nlet s = \"(* not comment *)\"\nlet q = {sql|select  *  (* keep *)|sql}\nlet id : 'a -> 'a = fun x -> x\nlet c = 'x'\nlet y = a // b\nlet t = {|line one\n\n  spaced   out (* keep *)|}\nlet z = 2\n"
+        );
+    }
+
+    #[test]
+    fn minify_fsharp_paren_comments_keep_verbatim_strings() {
+        // F# `(* ... *)` comments (nested, multi-line) were kept,
+        // and verbatim/triple-quoted string bodies were minified
+        // as code: a `//` inside truncated the line, blank lines
+        // dropped and space runs collapsed, corrupting the string.
+        // `//` line comments still go, `'T` is a type variable,
+        // and `(*)` stays the multiplication operator.
+        let fs = "(* header\n(* nested *) still comment *)\nlet inc x = x + 1 // trailing\nlet s = \"(* not comment *)\" (* real *)\nlet v = @\"path // keep  \"\"quoted\"\" (* keep *)\"\nlet m = @\"line one\n\n  spaced   out // keep\"\nlet t = \"\"\"raw (* keep *)\n\n  spaced   out\"\"\" // tail\nlet id (x: 'T) : 'T = x (* id *)\nlet mul = (*) 2 3\nlet c = 'x'\nlet y = a / b\n";
+        assert_eq!(
+            minify_code(fs, "fsharp"),
+            "let inc x = x + 1\nlet s = \"(* not comment *)\"\nlet v = @\"path // keep  \"\"quoted\"\" (* keep *)\"\nlet m = @\"line one\n\n  spaced   out // keep\"\nlet t = \"\"\"raw (* keep *)\n\n  spaced   out\"\"\"\nlet id (x: 'T) : 'T = x\nlet mul = (*) 2 3\nlet c = 'x'\nlet y = a / b\n"
         );
     }
 

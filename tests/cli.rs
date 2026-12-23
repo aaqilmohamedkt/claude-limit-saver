@@ -802,3 +802,21 @@ fn code_strips_ocaml_comments_keeps_quoted_strings() {
         "let inc x = x + 1\nlet q = {|a  b (* keep *)|}\n"
     );
 }
+
+#[test]
+fn code_strips_fsharp_comments_keeps_verbatim_strings() {
+    // .fs infers fsharp: (* *) and // comments go, verbatim stays.
+    let path = std::env::temp_dir().join("clsaver-fsharp-test.fs");
+    std::fs::write(
+        &path,
+        "(* header *)\nlet inc x = x + 1 // trailing\nlet v = @\"a  b // keep\"\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "let inc x = x + 1\nlet v = @\"a  b // keep\"\n"
+    );
+}

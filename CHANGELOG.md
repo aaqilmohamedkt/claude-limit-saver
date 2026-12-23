@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- `clsaver code` now handles F# (`.fs`/`.fsx`/`.fsi` infer their language): nested/multi-line `(* ... *)` and `//` comments are stripped string-aware while verbatim `@"..."` and triple-quoted `"""..."""` string bodies are kept verbatim and `'T` is treated as a type variable; previously `(* ... *)` comments were kept and a `//` inside a verbatim string truncated the line while blank lines and space runs in the body were dropped or collapsed, corrupting the string.
 - `clsaver code` now strips OCaml `(* ... *)` comments (nested and multi-line, string-aware; `.ml`/`.mli` infer their language) while keeping quoted strings `{id|...|id}` verbatim and treating `'a` as a type variable and `//` as an operator; previously OCaml comments were kept, so commented OCaml saved nothing.
 - `clsaver code` now handles HTML/XML/SVG (`.html`/`.htm`/`.xhtml`/`.xml`/`.svg` infer their language): `<!-- ... -->` comments are stripped (multi-line, attribute-value-aware) while CDATA sections and `<pre>`/`<textarea>`/`<script>`/`<style>` bodies are kept verbatim. Previously markup comments were kept, an unquoted `href=http://...` truncated at the `//`, and `<pre>` space runs and blank lines were collapsed or dropped, corrupting the page.
 - `clsaver code` now strips PHP `#` comments (keeping `#[...]` attributes and `#` inside strings) and keeps heredoc/nowdoc bodies verbatim; previously `#` comments were kept and a `//` inside a heredoc truncated the line while blank lines and space runs in the body were dropped or collapsed, corrupting the string.

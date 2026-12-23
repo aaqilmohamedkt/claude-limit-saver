@@ -480,6 +480,7 @@ fn lang_of(args: &[String], text: &str) -> String {
             "hs" | "lhs" => Some("haskell"),
             "elm" => Some("elm"),
             "ml" | "mli" => Some("ocaml"),
+            "fs" | "fsx" | "fsi" => Some("fsharp"),
             "html" | "htm" | "xhtml" => Some("html"),
             "xml" => Some("xml"),
             "svg" => Some("svg"),
