@@ -913,3 +913,23 @@ fn code_keeps_swift_regex_literals_verbatim() {
         "let r = #/https?://[^  ]+/#\nlet t = /x[  ]y/\nlet u = a / b\n"
     );
 }
+
+#[test]
+fn code_keeps_swift_interpolation_holes_verbatim() {
+    // .swift infers swift: a nested string inside an
+    // interpolation hole must not end the outer string, so a
+    // `//` inside the hole is not a comment.
+    let path = std::env::temp_dir().join("clsaver-swift-interp-test.swift");
+    std::fs::write(
+        &path,
+        "let s = \"url \\(dict[\"a // b\"]) end\" // real\nlet w = 1\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "let s = \"url \\(dict[\"a // b\"]) end\"\nlet w = 1\n"
+    );
+}

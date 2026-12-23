@@ -453,6 +453,117 @@ fn swift_bare_regex_end(chars: &[char], start: usize) -> Option<usize> {
     None
 }
 
+/// End (exclusive) of a Swift string body starting just past its
+/// opening quote(s) at `start`, or None if it does not close on
+/// this line. `hashes` is the raw-string hash count (0 for a plain
+/// string); `multiline` selects the `"""` close. Interpolation
+/// holes (`\(...)`, or `\#(...)` in a raw string) are scanned as
+/// code: nested strings inside a hole must not end the string
+/// early — treating the first inner quote as the close used to
+/// truncate `"url \(dict["a // b"]) end"` at the `//`. In a raw
+/// string a bare `\(` is literal text, not a hole.
+fn swift_string_end(chars: &[char], start: usize, hashes: usize, multiline: bool) -> Option<usize> {
+    let mut j = start;
+    while j < chars.len() {
+        if let Some(len) = swift_raw_close_len(chars, j, hashes, multiline) {
+            return Some(j + len);
+        }
+        if chars[j] == '\\' {
+            // Interpolation: `\` + `hashes` hashes + `(`.
+            if (0..hashes).all(|k| chars.get(j + 1 + k) == Some(&'#'))
+                && chars.get(j + 1 + hashes) == Some(&'(')
+            {
+                j = swift_interpolation_end(chars, j + 2 + hashes)?;
+                continue;
+            }
+            if hashes == 0 {
+                // Plain escape: the next char is content.
+                j += 2;
+                continue;
+            }
+            if (0..hashes).all(|k| chars.get(j + 1 + k) == Some(&'#'))
+                && j + 1 + hashes < chars.len()
+            {
+                // Raw escape `\#n` etc.: content, not a close.
+                j += 2 + hashes;
+                continue;
+            }
+        }
+        j += 1;
+    }
+    None
+}
+
+/// End (exclusive) of a Swift interpolation hole starting just
+/// past its `\(` at `start`, or None if it does not close on this
+/// line. Nested strings/raw strings/extended regexes and nested
+/// block comments inside the hole are skipped whole, so quotes,
+/// parens and `//` inside them do not affect the depth. A `//`
+/// comment inside a hole comments out the rest of the line, so
+/// the string cannot close here.
+fn swift_interpolation_end(chars: &[char], start: usize) -> Option<usize> {
+    let mut depth = 1usize;
+    let mut j = start;
+    while j < chars.len() {
+        if let Some((hashes, content_start, multiline)) = swift_raw_open(chars, j) {
+            j = swift_string_end(chars, content_start, hashes, multiline)?;
+        } else if let Some((hashes, content_start)) = swift_regex_open(chars, j) {
+            let mut k = content_start;
+            loop {
+                if k >= chars.len() {
+                    return None;
+                }
+                if chars[k] == '\\' {
+                    k += 2;
+                } else if let Some(len) = swift_regex_close_len(chars, k, hashes) {
+                    k += len;
+                    break;
+                } else {
+                    k += 1;
+                }
+            }
+            j = k;
+        } else if chars[j] == '"' {
+            let multiline = chars.get(j + 1) == Some(&'"') && chars.get(j + 2) == Some(&'"');
+            let content_start = if multiline { j + 3 } else { j + 1 };
+            j = swift_string_end(chars, content_start, 0, multiline)?;
+        } else if chars[j] == '/' && chars.get(j + 1) == Some(&'*') {
+            // Nested block comment: quotes/parens inside are text.
+            let mut block = 1usize;
+            j += 2;
+            while j < chars.len() && block > 0 {
+                if chars[j] == '/' && chars.get(j + 1) == Some(&'*') {
+                    block += 1;
+                    j += 2;
+                } else if chars[j] == '*' && chars.get(j + 1) == Some(&'/') {
+                    block -= 1;
+                    j += 2;
+                } else {
+                    j += 1;
+                }
+            }
+            if block > 0 {
+                return None;
+            }
+        } else if chars[j] == '/' && chars.get(j + 1) == Some(&'/') {
+            return None;
+        } else {
+            match chars[j] {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(j + 1);
+                    }
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+    }
+    None
+}
+
 /// Is the `'` at `i` a Rust lifetime/label (`'a`, `'static`,
 /// `'outer:`) rather than a char literal (`'a'`, `'\n'`)? A
 /// lifetime is an identifier not followed by a closing quote;
@@ -1252,6 +1363,17 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             }
             if swift_lang {
                 if let Some((hashes, content_start, multiline)) = swift_raw_open(&bytes, i) {
+                    // A single-line raw string that closes here is
+                    // copied whole so an interpolation hole
+                    // containing `"#` cannot close it early;
+                    // otherwise the state branch copies the body.
+                    if !multiline {
+                        if let Some(end) = swift_string_end(&bytes, content_start, hashes, false) {
+                            s.extend(&bytes[i..end]);
+                            i = end;
+                            continue;
+                        }
+                    }
                     s.extend(&bytes[i..content_start]);
                     i = content_start;
                     in_swift_raw = Some((hashes, multiline));
@@ -1262,6 +1384,18 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                     i = content_start;
                     in_swift_regex = Some(hashes);
                     continue;
+                }
+                if c == '"' && !(next == Some('"') && bytes.get(i + 2) == Some(&'"')) {
+                    // Plain string: copy whole if it closes on
+                    // this line so interpolation holes containing
+                    // nested strings are not cut at a `//` inside
+                    // the hole; otherwise fall through to the
+                    // plain quote handling below.
+                    if let Some(end) = swift_string_end(&bytes, i + 1, 0, false) {
+                        s.extend(&bytes[i..end]);
+                        i = end;
+                        continue;
+                    }
                 }
             }
             if text_block_lang {
@@ -1708,19 +1842,37 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 // of line (its state carries over in the main
                 // pass).
                 if let Some((hashes, content_start, multiline)) = swift_raw_open(&chars, i) {
-                    let mut end = content_start;
-                    while end < chars.len() {
-                        if let Some(len) = swift_raw_close_len(&chars, end, hashes, multiline) {
-                            end += len;
-                            break;
+                    // Single-line: interpolation-aware end, so a
+                    // hole containing `"#` does not close it early.
+                    let end = if multiline {
+                        let mut end = content_start;
+                        while end < chars.len() {
+                            if let Some(len) = swift_raw_close_len(&chars, end, hashes, multiline) {
+                                end += len;
+                                break;
+                            }
+                            end += 1;
                         }
-                        end += 1;
-                    }
-                    let end = end.min(chars.len());
+                        end.min(chars.len())
+                    } else {
+                        swift_string_end(&chars, content_start, hashes, false)
+                            .unwrap_or(chars.len())
+                    };
                     collapsed.extend(&chars[i..end]);
                     last_space = false;
                     i = end;
                     continue;
+                }
+                // Plain Swift string on this line: spaces inside
+                // (and inside interpolation holes' nested
+                // strings) are content.
+                if c == '"' && !(chars.get(i + 1) == Some(&'"') && chars.get(i + 2) == Some(&'"')) {
+                    if let Some(end) = swift_string_end(&chars, i + 1, 0, false) {
+                        collapsed.extend(&chars[i..end]);
+                        last_space = false;
+                        i = end;
+                        continue;
+                    }
                 }
                 // Swift extended regex on this line: spaces and
                 // `//` inside are pattern. An unterminated body
@@ -3464,6 +3616,20 @@ mod tests {
         assert_eq!(
             minify_code(swift, "swift"),
             "let r = #/https?://[^  ]+/#\nlet s = ##/a  b /# still pattern/##\nlet t = /x[  ]y\\/z/\nlet u = a / b / c\nlet v = #/\n  multi   line\n/#\nlet w = 1\n"
+        );
+    }
+
+    #[test]
+    fn minify_swift_interpolation_holes_keep_nested_strings() {
+        // A nested string inside a Swift interpolation hole ended
+        // the outer string at its first quote, so a `//` inside
+        // the hole truncated the line. Holes are scanned as code
+        // (nested strings, raw strings, block comments); a bare
+        // `\(` in a raw string is literal, `\#(` is its hole.
+        let swift = "// header\nlet s = \"url \\(dict[\"a // b\"]) end\" // real\nlet t = \"x \\(foo(\"y // z\", 1))  spaced   inside\"\nlet u = #\"raw \\(literal) \\#(dict[#\"k\"#]) tail\"# // real\nlet v = \"a \\(x /* ) \" */ + 1) b\"\nlet w = 1 // tail\n";
+        assert_eq!(
+            minify_code(swift, "swift"),
+            "let s = \"url \\(dict[\"a // b\"]) end\"\nlet t = \"x \\(foo(\"y // z\", 1))  spaced   inside\"\nlet u = #\"raw \\(literal) \\#(dict[#\"k\"#]) tail\"#\nlet v = \"a \\(x /* ) \" */ + 1) b\"\nlet w = 1\n"
         );
     }
 
