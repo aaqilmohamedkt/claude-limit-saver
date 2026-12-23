@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- `clsaver code` now keeps Swift raw strings (`#"..."#`, `##"..."##`, `#"""..."""#`) verbatim: previously a `//` after a bare quote inside one truncated the line, and a `"""` without the closing hashes ended a raw multiline body early so its blank lines and space runs were dropped or collapsed, corrupting the string.
 - `clsaver code` now strips nested `/* ... /* ... */ ... */` block comments in Rust, Swift, Kotlin and Scala, where they nest; previously the comment ended at the first `*/`, leaking the rest of the comment and a stray `*/` into the output as code. Java/Dart/C-like languages keep first-`*/`-closes behaviour, as they do not nest.
 - `clsaver code` now keeps Java text blocks, Kotlin raw strings, Scala triple-quoted strings, Swift multiline strings and Dart triple-quoted strings (including raw-prefixed Dart) verbatim across lines, and treats `/` as division in those languages; previously a `//` inside such a body truncated the line while blank lines and space runs were dropped or collapsed, corrupting the string.
 - `clsaver code` now handles C# verbatim `@"..."`, raw `"""..."""` and interpolated `$"..."` strings (`.cs` already inferred its language): verbatim/raw bodies are kept verbatim across lines and interpolation holes containing nested strings no longer truncate at a `//` inside the hole; previously blank lines and space runs in verbatim/raw bodies were dropped or collapsed and `$"{dict["a // b"]}"` was cut at the `//`, corrupting the code.

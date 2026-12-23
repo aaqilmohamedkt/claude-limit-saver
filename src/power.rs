@@ -360,6 +360,40 @@ fn rust_raw_closes(chars: &[char], i: usize, hashes: usize) -> bool {
     chars[i] == '"' && (0..hashes).all(|k| chars.get(i + 1 + k) == Some(&'#'))
 }
 
+/// If a Swift raw string (`#"…"#`, `##"…"##`, `#"""…"""#`) opens
+/// at `i`, return (hash count, index just past the opening
+/// quote(s), is-multiline). Inside, quotes and `//` are content
+/// and backslashes are literal; only a quote (or `"""`) followed
+/// by the same number of `#` closes it. `#available`, `#if` etc.
+/// have no quote after the hashes, so they never match.
+fn swift_raw_open(chars: &[char], i: usize) -> Option<(usize, usize, bool)> {
+    if chars[i] != '#' {
+        return None;
+    }
+    let mut j = i;
+    while chars.get(j) == Some(&'#') {
+        j += 1;
+    }
+    if chars.get(j) != Some(&'"') {
+        return None;
+    }
+    let multiline = chars.get(j + 1) == Some(&'"') && chars.get(j + 2) == Some(&'"');
+    Some((j - i, if multiline { j + 3 } else { j + 1 }, multiline))
+}
+
+/// Length of the Swift raw-string closing delimiter at `i`
+/// (quote(s) plus `hashes` hashes), if one starts there.
+fn swift_raw_close_len(chars: &[char], i: usize, hashes: usize, multiline: bool) -> Option<usize> {
+    let quotes = if multiline { 3 } else { 1 };
+    if (0..quotes).all(|k| chars.get(i + k) == Some(&'"'))
+        && (0..hashes).all(|k| chars.get(i + quotes + k) == Some(&'#'))
+    {
+        Some(quotes + hashes)
+    } else {
+        None
+    }
+}
+
 /// Is the `'` at `i` a Rust lifetime/label (`'a`, `'static`,
 /// `'outer:`) rather than a char literal (`'a'`, `'\n'`)? A
 /// lifetime is an identifier not followed by a closing quote;
@@ -717,6 +751,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     // (and a stray `*/`) into the output as code. Java, Dart
     // and C-like languages do not nest, so they keep the
     // first-`*/`-closes behaviour.
+    let swift_lang = lang_lower == "swift";
     let nested_block_lang = matches!(
         lang_lower.as_str(),
         "rust" | "rs" | "swift" | "kotlin" | "kt" | "kts" | "scala"
@@ -738,6 +773,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     let mut in_triple_fs = false;
     let mut in_cs_raw: Option<usize> = None;
     let mut in_text_block: Option<(char, bool)> = None;
+    let mut in_swift_raw: Option<(usize, bool)> = None;
     let mut in_pragma = false;
     let mut out_lines: Vec<String> = Vec::new();
     let mut block_depth = 0usize;
@@ -798,8 +834,11 @@ pub fn minify_code(code: &str, lang: &str) -> String {
         let started_in_lua_string = matches!(in_lua_long, Some((false, _)));
         let started_in_markup_raw = in_cdata || in_raw_text.is_some();
         let started_in_quoted = in_quoted.is_some();
-        let started_in_fs_string =
-            in_verbatim || in_triple_fs || in_cs_raw.is_some() || in_text_block.is_some();
+        let started_in_fs_string = in_verbatim
+            || in_triple_fs
+            || in_cs_raw.is_some()
+            || in_text_block.is_some()
+            || in_swift_raw.is_some();
         let line_start_in_tag = in_tag;
         let line_start_markup_quote = markup_quote;
         let bytes: Vec<char> = if started_in_template
@@ -936,6 +975,20 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                     s.extend(&bytes[i..i + 3]);
                     i += 3;
                     in_text_block = None;
+                } else {
+                    s.push(c);
+                    i += 1;
+                }
+                continue;
+            }
+            if let Some((hashes, multiline)) = in_swift_raw {
+                // Swift raw-string content verbatim until the
+                // matching quote(s)+hashes; a bare quote or
+                // `"""` without the hashes is content.
+                if let Some(len) = swift_raw_close_len(&bytes, i, hashes, multiline) {
+                    s.extend(&bytes[i..i + len]);
+                    i += len;
+                    in_swift_raw = None;
                 } else {
                     s.push(c);
                     i += 1;
@@ -1111,6 +1164,14 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                     // Type variable 'T, not a char literal.
                     s.push(c);
                     i += 1;
+                    continue;
+                }
+            }
+            if swift_lang {
+                if let Some((hashes, content_start, multiline)) = swift_raw_open(&bytes, i) {
+                    s.extend(&bytes[i..content_start]);
+                    i = content_start;
+                    in_swift_raw = Some((hashes, multiline));
                     continue;
                 }
             }
@@ -1387,6 +1448,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 || in_triple_fs
                 || in_cs_raw.is_some()
                 || in_text_block.is_some()
+                || in_swift_raw.is_some()
             {
                 out_lines.push(s);
             } else {
@@ -1403,6 +1465,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             || in_triple_fs
             || in_cs_raw.is_some()
             || in_text_block.is_some()
+            || in_swift_raw.is_some()
         {
             s.clone()
         } else {
@@ -1539,6 +1602,27 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 last_space = false;
                 i += 1;
                 continue;
+            }
+            if swift_lang {
+                // Swift raw string on this line: spaces inside
+                // are content. An unterminated body runs to end
+                // of line (its state carries over in the main
+                // pass).
+                if let Some((hashes, content_start, multiline)) = swift_raw_open(&chars, i) {
+                    let mut end = content_start;
+                    while end < chars.len() {
+                        if let Some(len) = swift_raw_close_len(&chars, end, hashes, multiline) {
+                            end += len;
+                            break;
+                        }
+                        end += 1;
+                    }
+                    let end = end.min(chars.len());
+                    collapsed.extend(&chars[i..end]);
+                    last_space = false;
+                    i = end;
+                    continue;
+                }
             }
             if text_block_lang {
                 // Text block on this line: spaces inside are
@@ -1755,6 +1839,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             || in_triple_fs
             || in_cs_raw.is_some()
             || in_text_block.is_some()
+            || in_swift_raw.is_some()
         {
             out_lines.push(format!("{}{}", indent, collapsed));
         } else {
@@ -3225,6 +3310,20 @@ mod tests {
         assert_eq!(minify_code(rust, "rust"), "let x = 1; let y = 2;\n");
         let java = "int x = 1; /* outer /* inner */ int y = 2;\n";
         assert_eq!(minify_code(java, "java"), "int x = 1; int y = 2;\n");
+    }
+
+    #[test]
+    fn minify_swift_raw_strings_kept_verbatim() {
+        // Swift raw strings (#"..."#, ##"..."##, #"""..."""#)
+        // were minified as code: a `//` after a bare quote
+        // truncated the line, a `"""` without the closing hashes
+        // ended a raw multiline body early and its space runs
+        // then collapsed. Real comments still go.
+        let swift = "// header\nlet a = #\"keep  double   spaces \" and // tail\"# // real\nlet b = ##\"path \\# still \"# raw\"##\nlet c = #\"\"\"\nbody \"\"\" not close\n  spaced   out\n\n\"\"\"#\nlet d = 1\n";
+        assert_eq!(
+            minify_code(swift, "swift"),
+            "let a = #\"keep  double   spaces \" and // tail\"#\nlet b = ##\"path \\# still \"# raw\"##\nlet c = #\"\"\"\nbody \"\"\" not close\n  spaced   out\n\n\"\"\"#\nlet d = 1\n"
+        );
     }
 
     #[test]

@@ -875,3 +875,22 @@ fn code_strips_nested_swift_block_comments() {
         "let x = 1 + 2\nlet y = \"/* keep */\"\n"
     );
 }
+
+#[test]
+fn code_keeps_swift_raw_strings_verbatim() {
+    // .swift infers swift: raw-string bodies stay verbatim,
+    // real comments go.
+    let path = std::env::temp_dir().join("clsaver-swift-raw-test.swift");
+    std::fs::write(
+        &path,
+        "// header\nlet a = #\"keep  spaces \" and // tail\"# // real\nlet c = #\"\"\"\nbody \"\"\" not close\n  spaced   out\n\"\"\"#\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "let a = #\"keep  spaces \" and // tail\"#\nlet c = #\"\"\"\nbody \"\"\" not close\n  spaced   out\n\"\"\"#\n"
+    );
+}
