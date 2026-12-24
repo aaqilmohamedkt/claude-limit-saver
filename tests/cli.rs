@@ -1827,3 +1827,22 @@ fn code_modula_comments_inferred_from_extension() {
         "MODULE M;\nBEGIN WriteString(\"keep (* this *)\") END M.\n"
     );
 }
+
+#[test]
+fn code_eiffel_comments_inferred_from_extension() {
+    // .e infers Eiffel: `--` comments dropped, markers in
+    // strings kept.
+    let path = std::env::temp_dir().join("clsaver-eiffel-test.e");
+    std::fs::write(
+        &path,
+        "class HELLO -- greeting\nfeature make do print (\"keep -- this\") end -- done\nend\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "class HELLO\nfeature make do print (\"keep -- this\") end\nend\n"
+    );
+}

@@ -4805,6 +4805,140 @@ fn strip_wirth_comments(line: &str, depth: &mut usize) -> String {
     out.iter().collect::<String>().trim_end().to_string()
 }
 
+/// Eiffel multi-line string state: a verbatim string
+/// (`"[...]"` or `"{...}"`, carrying its closing bracket)
+/// or a basic string continued with a trailing `%`.
+#[derive(Clone, Copy, PartialEq)]
+enum EiffelString {
+    Verbatim(char),
+    Basic,
+}
+
+/// Strip an Eiffel `--` line comment. Markers inside
+/// `"..."` strings are content (`%` escapes the next
+/// character, so `%"` does not end the string and `%%`
+/// is a literal percent), as are `'x'` / `'%N'` /
+/// `'%''` character constants. Verbatim strings
+/// (`"[...]"`, `"{...}"`) and `%`-continued basic
+/// strings keep their bodies verbatim across lines;
+/// `state` carries that. `a - -1` is subtraction, not a
+/// comment. An unterminated string keeps the rest.
+fn strip_eiffel_comments(line: &str, state: &mut Option<EiffelString>) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0;
+    if let Some(EiffelString::Verbatim(close)) = *state {
+        // Body is verbatim until the `]"` / `}"` closer;
+        // anything after it on the line is code again.
+        while i + 1 < chars.len() {
+            if chars[i] == close && chars[i + 1] == '"' {
+                *state = None;
+                i += 2;
+                break;
+            }
+            i += 1;
+        }
+        if state.is_some() {
+            return line.to_string();
+        }
+    } else if *state == Some(EiffelString::Basic) {
+        // Continued basic string: verbatim until an
+        // unescaped `"`, then code resumes.
+        while i < chars.len() {
+            match chars[i] {
+                '%' => i += 2,
+                '"' => {
+                    *state = None;
+                    i += 1;
+                    break;
+                }
+                _ => i += 1,
+            }
+        }
+        if state.is_some() {
+            return line.to_string();
+        }
+    }
+    while i < chars.len() {
+        match chars[i] {
+            '"' => {
+                // Verbatim opener `"[` / `"{`: the rest of
+                // the line is string body.
+                if matches!(chars.get(i + 1), Some('[' | '{')) {
+                    let open = chars[i + 1];
+                    let close = if open == '[' { ']' } else { '}' };
+                    // A closer on the same line ends it here.
+                    let mut j = i + 2;
+                    let mut closed = false;
+                    while j + 1 < chars.len() {
+                        if chars[j] == close && chars[j + 1] == '"' {
+                            closed = true;
+                            break;
+                        }
+                        j += 1;
+                    }
+                    if closed {
+                        i = j + 2;
+                        continue;
+                    }
+                    *state = Some(EiffelString::Verbatim(close));
+                    return line.to_string();
+                }
+                i += 1;
+                let mut closed = false;
+                while i < chars.len() {
+                    match chars[i] {
+                        '%' => i += 2,
+                        '"' => {
+                            i += 1;
+                            closed = true;
+                            break;
+                        }
+                        _ => i += 1,
+                    }
+                }
+                if !closed {
+                    // Only a trailing `%` legitimately
+                    // continues a basic string; either way
+                    // keep the rest rather than guess.
+                    *state = Some(EiffelString::Basic);
+                    return line.to_string();
+                }
+            }
+            '\'' => {
+                // Character constant: 'x', '%N', '%'' or
+                // '%/65/'. Anything else is left alone.
+                let mut j = i + 1;
+                if chars.get(j) == Some(&'%') {
+                    j += 1;
+                    if chars.get(j) == Some(&'/') {
+                        j += 1;
+                        while j < chars.len() && chars[j].is_ascii_digit() {
+                            j += 1;
+                        }
+                        if chars.get(j) == Some(&'/') {
+                            j += 1;
+                        }
+                    } else if j < chars.len() {
+                        j += 1;
+                    }
+                } else if j < chars.len() {
+                    j += 1;
+                }
+                if chars.get(j) == Some(&'\'') {
+                    i = j + 1;
+                } else {
+                    i += 1;
+                }
+            }
+            '-' if chars.get(i + 1) == Some(&'-') => {
+                return chars[..i].iter().collect::<String>().trim_end().to_string();
+            }
+            _ => i += 1,
+        }
+    }
+    line.to_string()
+}
+
 /// Strip an AWK `#` line comment. Markers inside `"..."`
 /// strings (backslash escapes) and `/.../` regex literals
 /// are content; a `/` after a value is division (`a / b`,
@@ -6178,6 +6312,11 @@ pub fn minify_code(code: &str, lang: &str) -> String {
         "modula" | "modula2" | "modula-2" | "oberon" | "oberon2" | "oberon-2" | "componentpascal"
     );
     let mut wirth_depth = 0usize;
+    // Eiffel: `--` line comments; markers in strings
+    // (`%` escapes), character constants and verbatim
+    // `"[...]"` / `"{...}"` string bodies are content.
+    let eiffel_lang = lang_lower == "eiffel";
+    let mut eiffel_string: Option<EiffelString> = None;
     let mut q_block = false;
     // SAS: `* ... ;` / `%* ... ;` statement and `/* ... */`
     // block comments; markers in strings and DATALINES data
@@ -6574,6 +6713,18 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             }
             let stripped = strip_wirth_comments(line, &mut wirth_depth);
             if stripped.trim().is_empty() {
+                continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if eiffel_lang {
+            if line.trim().is_empty() && eiffel_string.is_none() {
+                continue;
+            }
+            let was_string = eiffel_string.is_some();
+            let stripped = strip_eiffel_comments(line, &mut eiffel_string);
+            if stripped.trim().is_empty() && !was_string {
                 continue;
             }
             out_lines.push(stripped);
@@ -10784,6 +10935,21 @@ mod tests {
         assert_eq!(
             minify_code("MODULE O; (* c *) BEGIN END O.\n", "oberon"),
             "MODULE O; BEGIN END O.\n"
+        );
+    }
+
+    #[test]
+    fn minify_eiffel_dash_comments_keep_strings() {
+        // Eiffel was an unknown language, so `--` comments
+        // were kept. They strip, while `--` inside strings
+        // (`%"`/`%%` are `%` escapes, not string ends),
+        // character constants, verbatim string bodies and
+        // `%`-continued strings is content, and `a - -1`
+        // stays subtraction.
+        let e = "-- header\nclass HELLO -- greeting\nfeature\n make do print (\"keep -- this %\"q%\"\") -- tail\n  c := '-'; d := '%N'; e := '%''; x := a - -1 -- tail\n  s := \"[\n   keep -- verbatim\n   ]\" -- tail\n  t := \"keep -- %\n   continued -- here\" -- tail\n end -- done\nend\n";
+        assert_eq!(
+            minify_code(e, "eiffel"),
+            "class HELLO\nfeature\n make do print (\"keep -- this %\"q%\"\")\n  c := '-'; d := '%N'; e := '%''; x := a - -1\n  s := \"[\n   keep -- verbatim\n   ]\"\n  t := \"keep -- %\n   continued -- here\"\n end\nend\n"
         );
     }
 
