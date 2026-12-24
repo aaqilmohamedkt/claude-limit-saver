@@ -1865,3 +1865,22 @@ fn code_simula_comments_inferred_from_extension() {
         "begin OutText(\"keep ! this;\") end\n"
     );
 }
+
+#[test]
+fn code_turing_comments_inferred_from_extension() {
+    // .tu infers Turing: `%` comments dropped, markers
+    // in strings kept.
+    let path = std::env::temp_dir().join("clsaver-turing-test.tu");
+    std::fs::write(
+        &path,
+        "% header\nvar x : int := 5 % set x\nput \"100% sure\"\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "var x : int := 5\nput \"100% sure\"\n"
+    );
+}

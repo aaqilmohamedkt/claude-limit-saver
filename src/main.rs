@@ -488,6 +488,7 @@ fn lang_of(args: &[String], text: &str) -> String {
             "mod" | "ob2" | "cp" => Some("modula2"),
             "e" => Some("eiffel"),
             "sim" | "simula" => Some("simula"),
+            "tu" | "turing" => Some("turing"),
             "sas" => Some("sas"),
             "do" | "ado" | "mata" => Some("stata"),
             "jl" => Some("julia"),

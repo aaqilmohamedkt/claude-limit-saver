@@ -4823,6 +4823,81 @@ fn strip_wirth_comments(line: &str, depth: &mut usize) -> String {
     out.iter().collect::<String>().trim_end().to_string()
 }
 
+/// Strip Turing comments: `%` to end of line and
+/// `/* ... */` blocks (may span lines, carried in
+/// `block`). Markers inside `"..."` strings (backslash
+/// escapes) and `'x'` character literals are content;
+/// `mod` is the remainder operator, so a bare `%` is
+/// never an operator. Removing a block does not glue
+/// tokens together. An unterminated string keeps the
+/// rest of the line.
+fn strip_turing_comments(line: &str, block: &mut bool) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<char> = Vec::new();
+    let mut i = 0;
+    let mut skip_spaces = false;
+    while i < chars.len() {
+        if *block {
+            if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                *block = false;
+                i += 2;
+                if out.last().is_none_or(|c| c.is_whitespace()) {
+                    skip_spaces = true;
+                } else if chars.get(i).is_some_and(|c| !c.is_whitespace()) {
+                    out.push(' ');
+                }
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if skip_spaces {
+            if chars[i].is_whitespace() {
+                i += 1;
+                continue;
+            }
+            skip_spaces = false;
+        }
+        match chars[i] {
+            '%' => break,
+            '/' if chars.get(i + 1) == Some(&'*') => {
+                *block = true;
+                i += 2;
+            }
+            '"' => {
+                out.push('"');
+                i += 1;
+                while i < chars.len() {
+                    out.push(chars[i]);
+                    i += 1;
+                    if chars[i - 1] == '\\' && i < chars.len() {
+                        out.push(chars[i]);
+                        i += 1;
+                    } else if chars[i - 1] == '"' {
+                        break;
+                    }
+                }
+            }
+            '\'' if chars.get(i + 2) == Some(&'\'')
+                || (chars.get(i + 1) == Some(&'\\') && chars.get(i + 3) == Some(&'\'')) =>
+            {
+                let end = if chars.get(i + 1) == Some(&'\\') {
+                    i + 4
+                } else {
+                    i + 3
+                };
+                out.extend_from_slice(&chars[i..end]);
+                i = end;
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out.iter().collect::<String>().trim_end().to_string()
+}
+
 /// Eiffel multi-line string state: a verbatim string
 /// (`"[...]"` or `"{...}"`, carrying its closing bracket)
 /// or a basic string continued with a trailing `%`.
@@ -6339,6 +6414,12 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     // `"[...]"` / `"{...}"` string bodies are content.
     let eiffel_lang = lang_lower == "eiffel";
     let mut eiffel_string: Option<EiffelString> = None;
+    // Turing: `%` line and `/* ... */` block comments;
+    // markers in strings/character literals are content.
+    // `.t` is not inferred (also Perl tests); use
+    // `--lang turing` for those files.
+    let turing_lang = matches!(lang_lower.as_str(), "turing" | "turingplus");
+    let mut turing_block = false;
     let mut q_block = false;
     // SAS: `* ... ;` / `%* ... ;` statement and `/* ... */`
     // block comments; markers in strings and DATALINES data
@@ -6758,6 +6839,17 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             let was_string = eiffel_string.is_some();
             let stripped = strip_eiffel_comments(line, &mut eiffel_string);
             if stripped.trim().is_empty() && !was_string {
+                continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if turing_lang {
+            if line.trim().is_empty() && !turing_block {
+                continue;
+            }
+            let stripped = strip_turing_comments(line, &mut turing_block);
+            if stripped.trim().is_empty() {
                 continue;
             }
             out_lines.push(stripped);
@@ -10997,6 +11089,19 @@ mod tests {
         assert_eq!(
             minify_code(sim, "simula"),
             "begin\n integer x;\n x := 1; OutText(\"keep comment ! this;\"); c := '!'; commentvar := commentx + 1\nend\n"
+        );
+    }
+
+    #[test]
+    fn minify_turing_percent_comments_keep_strings() {
+        // Turing was an unknown language, so `%` comments
+        // were kept. They strip (as do `/* ... */` blocks),
+        // while markers in strings and character literals
+        // are content and `mod` stays the operator.
+        let t = "% header\nvar x : int := 7 mod 3 % remainder\nput \"100% sure /* keep */ \\\"q\\\"\" % tail\nvar c : char := '%'\n/* block\n comment */ put x\nput x/*glued*/+1\n";
+        assert_eq!(
+            minify_code(t, "turing"),
+            "var x : int := 7 mod 3\nput \"100% sure /* keep */ \\\"q\\\"\"\nvar c : char := '%'\nput x\nput x +1\n"
         );
     }
 
