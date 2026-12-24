@@ -740,6 +740,196 @@ fn strip_powershell_comments(line: &str, in_block: &mut bool, here: &mut Option<
     out.trim_end().to_string()
 }
 
+/// Index just past an Elixir interpolation hole; `i` is at the
+/// `{` of `#{`. Nested strings/sigils/char literals are scanned
+/// as code so a `}` or `#` inside them does not end the hole.
+fn elixir_hole_end(chars: &[char], i: usize) -> usize {
+    let (mut depth, mut j) = (0usize, i);
+    while j < chars.len() {
+        match chars[j] {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return j + 1;
+                }
+            }
+            '"' | '\'' => {
+                j = elixir_string_end(chars, j, chars[j]);
+                continue;
+            }
+            '~' => {
+                if let Some((end, _)) = elixir_sigil_end(chars, j) {
+                    j = end;
+                    continue;
+                }
+            }
+            '?' if j + 1 < chars.len() => {
+                j += 2;
+                continue;
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    chars.len()
+}
+
+/// Index just past an Elixir string/charlist starting at `i`
+/// (quote `q`), honouring `\` escapes and `#{...}` holes.
+fn elixir_string_end(chars: &[char], i: usize, q: char) -> usize {
+    let mut j = i + 1;
+    while j < chars.len() {
+        match chars[j] {
+            '\\' => j += 2,
+            '#' if chars.get(j + 1) == Some(&'{') => {
+                j = elixir_hole_end(chars, j + 1);
+            }
+            c if c == q => return j + 1,
+            _ => j += 1,
+        }
+    }
+    chars.len()
+}
+
+/// If an Elixir sigil (`~s(...)`, `~S"..."`, `~r/.../i`,
+/// `~HTML"""..."""`) opens at `i`, return (index just past it,
+/// heredoc quote when it is a triple-quote sigil whose body
+/// continues on the next lines). Lowercase sigils interpolate
+/// and honour escapes; uppercase ones are raw. Paired
+/// delimiters nest.
+fn elixir_sigil_end(chars: &[char], i: usize) -> Option<(usize, Option<char>)> {
+    if chars[i] != '~' {
+        return None;
+    }
+    let mut j = i + 1;
+    while chars.get(j).is_some_and(|c| c.is_ascii_alphabetic()) {
+        j += 1;
+    }
+    if j == i + 1 {
+        return None;
+    }
+    let raw = chars[i + 1].is_ascii_uppercase();
+    let open = *chars.get(j)?;
+    let close = match open {
+        '(' => ')',
+        '[' => ']',
+        '{' => '}',
+        '<' => '>',
+        '/' | '|' | '"' | '\'' => open,
+        _ => return None,
+    };
+    if (open == '"' || open == '\'')
+        && chars.get(j + 1) == Some(&open)
+        && chars.get(j + 2) == Some(&open)
+    {
+        // Heredoc sigil: body starts on the next line unless a
+        // closing triple is already on this one.
+        let mut k = j + 3;
+        while k + 2 < chars.len() {
+            if chars[k] == open && chars[k + 1] == open && chars[k + 2] == open {
+                return Some((k + 3, None));
+            }
+            k += 1;
+        }
+        return Some((chars.len(), Some(open)));
+    }
+    let paired = open != close;
+    let (mut depth, mut k) = (1usize, j + 1);
+    while k < chars.len() {
+        match chars[k] {
+            '\\' if !raw => k += 2,
+            '#' if !raw && chars.get(k + 1) == Some(&'{') => {
+                k = elixir_hole_end(chars, k + 1);
+            }
+            c if paired && c == open => {
+                depth += 1;
+                k += 1;
+            }
+            c if c == close => {
+                depth -= 1;
+                k += 1;
+                if depth == 0 {
+                    // Trailing modifier letters (e.g. ~r/.../i).
+                    while chars.get(k).is_some_and(|c| c.is_ascii_alphabetic()) {
+                        k += 1;
+                    }
+                    return Some((k, None));
+                }
+            }
+            _ => k += 1,
+        }
+    }
+    Some((chars.len(), None))
+}
+
+/// Strip a trailing `#` comment from an Elixir line, keeping
+/// `#` inside strings, charlists, sigils and `?#` char
+/// literals. A triple-quote heredoc opener (plain or sigil)
+/// sets `heredoc`; the caller keeps body lines verbatim until
+/// the closing triple. Anything unterminated keeps the rest.
+fn strip_elixir_comments(line: &str, heredoc: &mut Option<char>) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '~' {
+            if let Some((end, open_heredoc)) = elixir_sigil_end(&chars, i) {
+                if open_heredoc.is_some() {
+                    *heredoc = open_heredoc;
+                }
+                i = end;
+                continue;
+            }
+        }
+        if (c == '"' || c == '\'') && chars.get(i + 1) == Some(&c) && chars.get(i + 2) == Some(&c) {
+            // Heredoc opener, unless it also closes on this line.
+            let mut k = i + 3;
+            let mut closed = None;
+            while k + 2 < chars.len() {
+                if chars[k] == c && chars[k + 1] == c && chars[k + 2] == c {
+                    closed = Some(k + 3);
+                    break;
+                }
+                k += 1;
+            }
+            match closed {
+                Some(end) => i = end,
+                None => {
+                    *heredoc = Some(c);
+                    i = chars.len();
+                }
+            }
+            continue;
+        }
+        if c == '"' || c == '\'' {
+            i = elixir_string_end(&chars, i, c);
+            continue;
+        }
+        if c == '?'
+            && i > 0
+            && i + 1 < chars.len()
+            && !chars[i - 1].is_alphanumeric()
+            && !matches!(chars[i - 1], '_' | '?' | '!')
+        {
+            // Char literal (?#, ?", ?\\): the next char is data.
+            // (i == 0 cannot happen for a real char literal at
+            // line start in practice, but guard anyway below.)
+            i += 2;
+            continue;
+        }
+        if c == '?' && i == 0 && i + 1 < chars.len() {
+            i += 2;
+            continue;
+        }
+        if c == '#' {
+            return chars[..i].iter().collect::<String>().trim_end().to_string();
+        }
+        i += 1;
+    }
+    line.to_string()
+}
+
 /// Strip a trailing `#` comment from a hash-language line, keeping
 /// `#` inside quotes and `#` glued to a word (URL fragments, shell
 /// `${var#pat}`). `triple` carries Python/Julia `"""`/`'''` state
@@ -2533,6 +2723,10 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     // (`@"`/`@'` opener last on its line, body verbatim until
     // the closing `"@`/`'@` at column 0).
     let powershell_lang = lang_lower == "powershell";
+    // Elixir: triple-quote heredocs (plain and sigil) keep their
+    // bodies verbatim; `#` inside strings/sigils is content.
+    let elixir_lang = lang_lower == "elixir";
+    let mut elixir_heredoc: Option<char> = None;
     let mut ps_block = false;
     let mut ps_here: Option<char> = None;
     // Perl: POD blocks (`=head1` ... `=cut`) are documentation,
@@ -2677,6 +2871,34 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                     out_lines.push(line.to_string());
                     continue;
                 }
+            }
+            if elixir_lang {
+                if let Some(q) = elixir_heredoc {
+                    let triple: String = [q, q, q].iter().collect();
+                    let trimmed = raw.trim_start();
+                    if let Some(rest) = trimmed.strip_prefix(triple.as_str()) {
+                        elixir_heredoc = None;
+                        let indent = &raw[..raw.len() - trimmed.len()];
+                        let stripped = strip_elixir_comments(rest, &mut elixir_heredoc);
+                        out_lines.push(format!("{indent}{triple}{stripped}"));
+                    } else {
+                        out_lines.push(raw.to_string());
+                    }
+                    continue;
+                }
+                if line.trim_start().starts_with("#!") {
+                    out_lines.push(line.to_string());
+                    continue;
+                }
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let stripped = strip_elixir_comments(line, &mut elixir_heredoc);
+                if stripped.trim().is_empty() {
+                    continue;
+                }
+                out_lines.push(stripped);
+                continue;
             }
             if julia_lang {
                 if julia_depth == 0
@@ -6194,6 +6416,20 @@ mod tests {
         assert_eq!(
             minify_code(ps, "powershell"),
             "$x = 1   + 2\n$msg = @\"\nhello # not comment\n\n<# keep #>\n\"@; $w = 3\n$single = @'\nliteral $x # keep\n'@\n$y = \"<# not comment #>\"\n$z = \"$( \"a # b\" ) keep\"\n$arr = @(\"a # b\", 'c')\nWrite-Host $x#glued\n"
+        );
+    }
+
+    #[test]
+    fn minify_elixir_heredocs_and_sigils() {
+        // Elixir heredoc bodies were cut at `#` with blank lines
+        // dropped, and sigil contents (`~S(keep # this)`) were
+        // truncated at the `#`. `#` in strings, interpolation
+        // holes and `?#` char literals is content; real comments
+        // still go, and code after a closing triple is kept.
+        let ex = "defmodule M do # mod\n  @doc \"\"\"\n  Says # hello\n\n  # not a comment\n  \"\"\"\n  def hi(name), do: \"hi #{name} # !\" # tail\n  @s ~s\"\"\"\n  sigil # body\n\n  end\n  \"\"\"\n  def x, do: ~S(keep # this)\n  def y, do: ~r/a#b/i # tail\n  def z, do: ?#\n  def w, do: \"#{inspect(\"a # b\")} end\" # tail\nend\n";
+        assert_eq!(
+            minify_code(ex, "elixir"),
+            "defmodule M do\n  @doc \"\"\"\n  Says # hello\n\n  # not a comment\n  \"\"\"\n  def hi(name), do: \"hi #{name} # !\"\n  @s ~s\"\"\"\n  sigil # body\n\n  end\n  \"\"\"\n  def x, do: ~S(keep # this)\n  def y, do: ~r/a#b/i\n  def z, do: ?#\n  def w, do: \"#{inspect(\"a # b\")} end\"\nend\n"
         );
     }
 

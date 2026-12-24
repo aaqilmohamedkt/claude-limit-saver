@@ -1257,3 +1257,22 @@ fn code_powershell_block_comments_and_here_strings() {
         "$x = 1\n$msg = @\"\nhello # keep\n\nworld\n\"@\nWrite-Host $msg\n"
     );
 }
+
+#[test]
+fn code_elixir_heredocs_and_sigils() {
+    // .ex infers elixir: heredoc bodies stay verbatim and sigil
+    // contents are not cut at `#`.
+    let path = std::env::temp_dir().join("clsaver-elixir-test.ex");
+    std::fs::write(
+        &path,
+        "defmodule M do # mod\n  @doc \"\"\"\n  Says # hello\n\n  world\n  \"\"\"\n  def x, do: ~S(keep # this) # tail\nend\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "defmodule M do\n  @doc \"\"\"\n  Says # hello\n\n  world\n  \"\"\"\n  def x, do: ~S(keep # this)\nend\n"
+    );
+}
