@@ -1122,3 +1122,23 @@ fn code_keeps_multiline_regular_interpolated_holes_verbatim() {
         "let s = $\"url {\n    dict[\"a // b\"]\n} tail // not comment\"\nlet t = 1\n"
     );
 }
+
+#[test]
+fn code_keeps_multiline_fsharp_plain_string_verbatim() {
+    // .fs infers its language: a plain "..." string spanning
+    // lines is content verbatim (blank lines, space runs and
+    // `(* ... *)` text kept), real comments after it stripped.
+    let fs = std::env::temp_dir().join("clsaver-multiline-fsharp-plain-test.fs");
+    std::fs::write(
+        &fs,
+        "let s = \"first\n\n   indented   spaces\n(* not comment *)\nlast\" // real\nlet t = 1 // real\n",
+    )
+    .unwrap();
+    let out = run(&["code", fs.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&fs);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "let s = \"first\n\n   indented   spaces\n(* not comment *)\nlast\"\nlet t = 1\n"
+    );
+}

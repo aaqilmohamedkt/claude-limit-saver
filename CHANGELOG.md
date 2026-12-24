@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- `clsaver code` now keeps plain (non-interpolated) F# `"..."` strings that span lines verbatim: previously the lines after the opener were minified as code, so blank lines were dropped, space runs collapsed and a `(* ... *)` line inside the string was removed, corrupting it. Real comments after the closing quote are still stripped.
 - `clsaver code` now tracks interpolation holes that span lines inside regular C#/F# `$"..."` strings (C# 11) as code across lines: a nested string inside such a hole no longer closes the outer string early, so the line is kept whole instead of being truncated at a `//` after the hole and losing the closing quote.
 - `clsaver code` now tracks interpolation holes that span lines inside C#/F# verbatim (`$@"..."`), raw (`$"""..."""`/`$$"""..."""`) and F# triple-quoted (`$"""..."""`) bodies as code across lines: a nested string closing on a later line inside such a hole no longer closes the outer body early, so the line is kept whole instead of being truncated at a `//` in the body and desyncing the lines after it.
 - `clsaver code` now tracks interpolation holes that span lines inside Kotlin/Scala/Dart triple-quoted strings (`${...}`) and Swift multiline strings (`\(...)`) as code across lines: a nested triple-quoted string inside such a hole no longer closes the outer body at its first `"""`, so the line is kept whole instead of being truncated at a `//` inside the hole and desyncing the lines after it. Scala plain `"""..."""` and Dart raw triples stay literal.

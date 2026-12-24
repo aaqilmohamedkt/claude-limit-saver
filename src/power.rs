@@ -1843,6 +1843,9 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     // Multi-line interpolated regular body ($"...", hole spanning
     // lines in C# 11 / F#); Some(fsharp).
     let mut in_interp_regular: Option<bool> = None;
+    // Plain F# "..." string spanning lines (F# allows a literal
+    // newline in a regular string); body is verbatim.
+    let mut in_regular_fs = false;
     // F# triple-quoted body; Some(interpolated `$"""..."""`).
     let mut in_triple_fs: Option<bool> = None;
     // (quote count, `$` count) for a C# raw string body.
@@ -1920,6 +1923,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
         let started_in_fs_string = in_verbatim
             || in_interp_verbatim.is_some()
             || in_interp_regular.is_some()
+            || in_regular_fs
             || in_triple_fs.is_some()
             || in_cs_raw.is_some()
             || in_text_block.is_some()
@@ -2099,6 +2103,27 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                     i += 1;
                     if c == '"' {
                         in_interp_regular = None;
+                    }
+                }
+                continue;
+            }
+            if in_regular_fs {
+                // Plain F# string content verbatim across lines:
+                // backslash escapes, a lone `"` closes, and blank
+                // lines / space runs / `//` / `(*` inside are data.
+                if c == '\\' {
+                    s.push(c);
+                    if let Some(n) = next {
+                        s.push(n);
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                } else {
+                    s.push(c);
+                    i += 1;
+                    if c == '"' {
+                        in_regular_fs = false;
                     }
                 }
                 continue;
@@ -2526,6 +2551,23 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                     }
                     continue;
                 }
+                if c == '"' {
+                    // Plain "..." string: F# allows it to span
+                    // lines, so one that does not close here uses
+                    // the state branch above; without it the next
+                    // lines were minified as code (blank lines
+                    // dropped, spaces collapsed, `(* ... *)` text
+                    // removed), corrupting the string.
+                    if let Some(end) = csharp_string_end(&bytes, i + 1, 3, 0, true, 0) {
+                        s.extend(&bytes[i..end]);
+                        i = end;
+                    } else {
+                        s.push(c);
+                        i += 1;
+                        in_regular_fs = true;
+                    }
+                    continue;
+                }
                 if c == '\'' && rust_lifetime(&bytes, i) {
                     // Type variable 'T, not a char literal.
                     s.push(c);
@@ -2926,6 +2968,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 || in_verbatim
                 || in_interp_verbatim.is_some()
                 || in_interp_regular.is_some()
+                || in_regular_fs
                 || in_triple_fs.is_some()
                 || in_cs_raw.is_some()
                 || in_text_block.is_some()
@@ -2946,6 +2989,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             || in_verbatim
             || in_interp_verbatim.is_some()
             || in_interp_regular.is_some()
+            || in_regular_fs
             || in_triple_fs.is_some()
             || in_cs_raw.is_some()
             || in_text_block.is_some()
@@ -3460,6 +3504,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             || in_verbatim
             || in_interp_verbatim.is_some()
             || in_interp_regular.is_some()
+            || in_regular_fs
             || in_triple_fs.is_some()
             || in_cs_raw.is_some()
             || in_text_block.is_some()
@@ -5185,6 +5230,20 @@ mod tests {
         assert_eq!(
             minify_code(fs, "fsharp"),
             "let s = $\"url {\n    dict[\"a // b\"]\n} tail // not comment\"\nlet x = 1\n"
+        );
+    }
+
+    #[test]
+    fn minify_fsharp_plain_string_spans_lines_verbatim() {
+        // A plain (non-interpolated) F# "..." string may span
+        // lines; it fell through to plain quote handling, so the
+        // following lines were minified as code: blank lines
+        // dropped, space runs collapsed and a `(* ... *)` line
+        // removed, corrupting the string.
+        let fs = "let s = \"first // not comment\n\n   indented   spaces\n(* not comment *)\nsecond \\\"quoted\\\" // still string\nlast\" // real comment\nlet x = 1 // real comment\n";
+        assert_eq!(
+            minify_code(fs, "fsharp"),
+            "let s = \"first // not comment\n\n   indented   spaces\n(* not comment *)\nsecond \\\"quoted\\\" // still string\nlast\"\nlet x = 1\n"
         );
     }
 
