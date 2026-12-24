@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- `clsaver code` now handles Ruby `=begin`/`=end` block comments (dropped; previously they leaked as code and a `#` inside one truncated the line), keeps heredoc bodies (`<<~SQL`, `<<-'text'`) verbatim instead of dropping their blank lines, and keeps the `__END__` DATA section verbatim. Shifts (`arr << item`, `a<<~flags`) and quoted `<<~` start no heredoc.
 - `clsaver code` now scans Python f-string `{...}` holes as code: a nested string reusing the outer quote (Python 3.12, e.g. `f"{d["a # b"]}"`) no longer truncates the line at the `#` inside it. Nested f-strings, `rf"..."`, format specs, `{{`/`}}` literals and multi-line `f"""..."""` bodies are handled; real trailing comments are still stripped.
 - `clsaver code` now keeps shell heredoc bodies (`<<EOF`, `<<-'EOF'`, several queued on one line) verbatim: previously a `#` inside one truncated the line and blank lines were dropped, corrupting the string. Herestrings (`<<<`), quoted `<<` and arithmetic shifts start no heredoc, and real comments outside the body are still stripped.
 - `clsaver code` now keeps plain (non-interpolated) F# `"..."` strings that span lines verbatim: previously the lines after the opener were minified as code, so blank lines were dropped, space runs collapsed and a `(* ... *)` line inside the string was removed, corrupting it. Real comments after the closing quote are still stripped.

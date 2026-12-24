@@ -1414,6 +1414,75 @@ fn shell_heredoc_labels(line: &str) -> Vec<(String, bool)> {
     out
 }
 
+/// Ruby heredoc labels opened on a line, in order. Only the
+/// unambiguous forms count: `<<~LABEL`, `<<-LABEL` and quoted
+/// `<<"LABEL"`/`<<'LABEL'`/`` <<`LABEL` `` (bare labels must start
+/// uppercase or `_`, so `a<<~flags` shift-of-negation and plain
+/// `arr << item` start nothing). Quoted strings on the line are
+/// skipped, so `"<<~SQL"` starts nothing either.
+fn ruby_heredoc_labels(line: &str) -> Vec<String> {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = Vec::new();
+    let mut quote: Option<char> = None;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if let Some(q) = quote {
+            if c == '\\' {
+                i += 2;
+                continue;
+            }
+            if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            '\\' => i += 2,
+            '\'' | '"' | '`' => {
+                quote = Some(c);
+                i += 1;
+            }
+            '<' if chars.get(i + 1) == Some(&'<') => {
+                let mut j = i + 2;
+                let squiggly = matches!(chars.get(j), Some('~') | Some('-'));
+                if squiggly {
+                    j += 1;
+                }
+                let label_quote = match chars.get(j) {
+                    Some(q @ ('\'' | '"' | '`')) => {
+                        j += 1;
+                        Some(*q)
+                    }
+                    _ => None,
+                };
+                let start = j;
+                let first_ok = match chars.get(j) {
+                    Some(c) if label_quote.is_some() => c.is_ascii_alphabetic() || *c == '_',
+                    Some(c) => c.is_ascii_uppercase() || *c == '_',
+                    None => false,
+                };
+                if (squiggly || label_quote.is_some()) && first_ok {
+                    j += 1;
+                    while matches!(chars.get(j), Some(c) if c.is_ascii_alphanumeric() || *c == '_')
+                    {
+                        j += 1;
+                    }
+                    if label_quote.is_none() || chars.get(j) == label_quote.as_ref() {
+                        out.push(chars[start..j].iter().collect());
+                        i = j + usize::from(label_quote.is_some());
+                        continue;
+                    }
+                }
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    out
+}
+
 /// A C# string opener at `i`: verbatim `@"..."`, interpolated
 /// verbatim `$@"..."`/`@$"...` (F# shares both), raw
 /// `"""..."""` (3+ quotes, optional `$` prefix), or interpolated
@@ -2094,6 +2163,13 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     // whose closing label may be indented and followed by `;`/`)`.
     let mut in_heredoc: Vec<(String, Option<bool>)> = Vec::new();
     let shell_lang = matches!(lang_lower.as_str(), "sh" | "bash" | "zsh" | "shell");
+    // Ruby: `=begin`/`=end` block comments (column 0 only),
+    // heredoc bodies are string content, and everything after a
+    // `__END__` line is the DATA section, kept verbatim.
+    let ruby_lang = matches!(lang_lower.as_str(), "ruby" | "rb");
+    let mut in_ruby_block = false;
+    let mut in_ruby_data = false;
+    let mut ruby_heredocs: Vec<String> = Vec::new();
     // Lua long bracket state: (is_comment, `=` level). Long strings
     // [[...]] are content; long comments --[[...]] are dropped.
     let mut in_lua_long: Option<(bool, usize)> = None;
@@ -2131,6 +2207,15 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     let mut in_raw: Option<usize> = None;
     for raw in code.lines() {
         let line = raw.trim_end();
+        if let Some(label) = ruby_heredocs.first().cloned() {
+            // Ruby heredoc body is string content verbatim until
+            // the label alone on a line (indented for `<<~`/`<<-`).
+            out_lines.push(raw.to_string());
+            if raw.trim() == label {
+                ruby_heredocs.remove(0);
+            }
+            continue;
+        }
         if let Some((label, shell)) = in_heredoc.first().cloned() {
             // Heredoc body is string content: keep every line
             // verbatim (blank lines, trailing space, `//`, `#`)
@@ -2165,6 +2250,31 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             continue;
         }
         if hash_lang {
+            if ruby_lang {
+                if in_ruby_data {
+                    out_lines.push(raw.to_string());
+                    continue;
+                }
+                let at_col0 = |kw: &str| {
+                    line.strip_prefix(kw)
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t']))
+                };
+                if in_ruby_block {
+                    if at_col0("=end") {
+                        in_ruby_block = false;
+                    }
+                    continue;
+                }
+                if at_col0("=begin") {
+                    in_ruby_block = true;
+                    continue;
+                }
+                if line == "__END__" {
+                    in_ruby_data = true;
+                    out_lines.push(line.to_string());
+                    continue;
+                }
+            }
             if in_triple_quote.is_none()
                 && line.trim_start().starts_with('#')
                 && !line.trim_start().starts_with("#!")
@@ -2195,6 +2305,9 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 for (label, strip_tabs) in shell_heredoc_labels(&stripped) {
                     in_heredoc.push((label, Some(strip_tabs)));
                 }
+            }
+            if ruby_lang {
+                ruby_heredocs.extend(ruby_heredoc_labels(&stripped));
             }
             out_lines.push(stripped);
             continue;
@@ -5572,6 +5685,19 @@ mod tests {
         assert_eq!(
             minify_code(py, "python"),
             "x = f\"{d[\"a # b\"]}\"\ny = f'{d['k # v']}'\nz = f\"{{lit}} {a} # text\"\nw = f\"{a:>{width}} {b!r}\"\nv = rf\"{d[\"#\"]}\"\nu = f\"{f'{d[\"#\"]}'}\"\nt = f\"\"\"head {d[\"#\"]}\nbody # keep\n\ntail\"\"\"\nprint(x)\n"
+        );
+    }
+
+    #[test]
+    fn minify_ruby_block_heredoc_and_data() {
+        // Ruby `=begin`/`=end` block comments leaked as code (and
+        // a `#` inside one truncated the line), heredoc bodies
+        // lost blank lines, and the `__END__` DATA section was
+        // minified as code. Shifts and quoted `<<~` start nothing.
+        let rb = "x = 1 # c\n=begin\nblock  comment # stuff\n\n=end\ny = arr << item # c\nz = a<<~flags\ns = \"<<~SQL\" # c\nq = <<~SQL\n  SELECT  * -- keep\n\n  WHERE a = '#x'\n  SQL\nt = <<-'text'\nkeep  #  this\ntext\nputs q # done\n__END__\ndata  # keep\n\nmore\n";
+        assert_eq!(
+            minify_code(rb, "ruby"),
+            "x = 1\ny = arr << item\nz = a<<~flags\ns = \"<<~SQL\"\nq = <<~SQL\n  SELECT  * -- keep\n\n  WHERE a = '#x'\n  SQL\nt = <<-'text'\nkeep  #  this\ntext\nputs q\n__END__\ndata  # keep\n\nmore\n"
         );
     }
 

@@ -1181,3 +1181,22 @@ fn code_keeps_multiline_fsharp_plain_string_verbatim() {
         "let s = \"first\n\n   indented   spaces\n(* not comment *)\nlast\"\nlet t = 1\n"
     );
 }
+
+#[test]
+fn code_ruby_block_comment_heredoc_and_data() {
+    // .rb infers ruby: =begin/=end block comments are dropped,
+    // heredoc bodies and the __END__ DATA section stay verbatim.
+    let path = std::env::temp_dir().join("clsaver-ruby-test.rb");
+    std::fs::write(
+        &path,
+        "x = 1 # c\n=begin\nblock # comment\n\n=end\ns = <<~SQL\n  SELECT  * -- keep\n\n  WHERE a = '#x'\nSQL\nputs s # done\n__END__\ndata  # keep\n\nmore\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "x = 1\ns = <<~SQL\n  SELECT  * -- keep\n\n  WHERE a = '#x'\nSQL\nputs s\n__END__\ndata  # keep\n\nmore\n"
+    );
+}
