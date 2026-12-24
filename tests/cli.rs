@@ -1089,3 +1089,36 @@ fn code_keeps_js_template_holes_verbatim() {
         "const a = `url ${dict[`x // y`]} end`;\nconst b = `url ${dict[\n    `x // y`]} end`;\n"
     );
 }
+
+#[test]
+fn code_keeps_multiline_regular_interpolated_holes_verbatim() {
+    // .cs/.fs infer their language: a hole spanning lines in a
+    // regular $"..." string must not let the nested string close
+    // the outer string early and truncate at the // after it.
+    let cs = std::env::temp_dir().join("clsaver-multiline-regular-interp-test.cs");
+    std::fs::write(
+        &cs,
+        "var s = $\"url {\n    dict[\"a // b\"]\n} tail // not comment\"; // real\nvar t = 1;\n",
+    )
+    .unwrap();
+    let out = run(&["code", cs.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&cs);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "var s = $\"url {\n    dict[\"a // b\"]\n} tail // not comment\";\nvar t = 1;\n"
+    );
+    let fs = std::env::temp_dir().join("clsaver-multiline-regular-interp-test.fs");
+    std::fs::write(
+        &fs,
+        "let s = $\"url {\n    dict[\"a // b\"]\n} tail // not comment\" // real\nlet t = 1\n",
+    )
+    .unwrap();
+    let out = run(&["code", fs.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&fs);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "let s = $\"url {\n    dict[\"a // b\"]\n} tail // not comment\"\nlet t = 1\n"
+    );
+}

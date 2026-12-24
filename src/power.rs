@@ -1840,6 +1840,9 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     let mut in_verbatim = false;
     // Multi-line interpolated verbatim body; Some(fsharp).
     let mut in_interp_verbatim: Option<bool> = None;
+    // Multi-line interpolated regular body ($"...", hole spanning
+    // lines in C# 11 / F#); Some(fsharp).
+    let mut in_interp_regular: Option<bool> = None;
     // F# triple-quoted body; Some(interpolated `$"""..."""`).
     let mut in_triple_fs: Option<bool> = None;
     // (quote count, `$` count) for a C# raw string body.
@@ -1916,6 +1919,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
         let started_in_quoted = in_quoted.is_some();
         let started_in_fs_string = in_verbatim
             || in_interp_verbatim.is_some()
+            || in_interp_regular.is_some()
             || in_triple_fs.is_some()
             || in_cs_raw.is_some()
             || in_text_block.is_some()
@@ -2050,6 +2054,51 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                     i += 1;
                     if c == '"' {
                         in_interp_verbatim = None;
+                    }
+                }
+                continue;
+            }
+            if let Some(fsharp) = in_interp_regular {
+                // Multi-line interpolated regular body: text is
+                // verbatim (backslash escapes, `{{`/`}}` literal),
+                // but a `{...}` hole is code — in C# 11 / F# a
+                // hole may span lines, and a nested string inside
+                // one must not close the body at its first quote,
+                // or a `//` after the hole truncates the line.
+                // A hole spanning lines is tracked as code across
+                // lines (cs_hole), not as literal body text.
+                if c == '\\' {
+                    s.push(c);
+                    if let Some(n) = next {
+                        s.push(n);
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                } else if (c == '{' && next == Some('{')) || (c == '}' && next == Some('}')) {
+                    s.extend(&bytes[i..i + 2]);
+                    i += 2;
+                } else if c == '{' {
+                    match csharp_hole_end(&bytes, i + 1, fsharp, 1) {
+                        Some(end) => {
+                            s.extend(&bytes[i..end]);
+                            i = end;
+                        }
+                        None => {
+                            cs_hole.push(CsHoleFrame::Code {
+                                depth: 0,
+                                close_braces: 1,
+                                fsharp,
+                            });
+                            s.push(c);
+                            i += 1;
+                        }
+                    }
+                } else {
+                    s.push(c);
+                    i += 1;
+                    if c == '"' {
+                        in_interp_regular = None;
                     }
                 }
                 continue;
@@ -2465,13 +2514,17 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 if c == '$' && next == Some('"') && bytes.get(i + 2) != Some(&'"') {
                     // Interpolated $"...": copy whole if it closes
                     // on this line (holes scanned as code);
-                    // otherwise fall through to plain quote
-                    // handling below.
+                    // otherwise a hole spans lines, so the state
+                    // branch above tracks it as code.
                     if let Some(end) = csharp_string_end(&bytes, i + 2, 2, 0, true, 0) {
                         s.extend(&bytes[i..end]);
                         i = end;
-                        continue;
+                    } else {
+                        s.extend(&bytes[i..i + 2]);
+                        i += 2;
+                        in_interp_regular = Some(true);
                     }
+                    continue;
                 }
                 if c == '\'' && rust_lifetime(&bytes, i) {
                     // Type variable 'T, not a char literal.
@@ -2601,8 +2654,9 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                         // a `//` inside the hole. A multi-line
                         // interpolated verbatim body falls back to
                         // the verbatim state branch; a plain
-                        // interpolated string falls through to the
-                        // plain quote handling below.
+                        // interpolated string whose hole spans
+                        // lines (C# 11) uses the regular state
+                        // branch.
                         if let Some(end) =
                             csharp_string_end(&bytes, i + open_len, kind, quotes, false, dollars)
                         {
@@ -2610,12 +2664,14 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                             i = end;
                             continue;
                         }
+                        s.extend(&bytes[i..i + open_len]);
+                        i += open_len;
                         if kind == 5 {
-                            s.extend(&bytes[i..i + open_len]);
-                            i += open_len;
                             in_interp_verbatim = Some(false);
-                            continue;
+                        } else {
+                            in_interp_regular = Some(false);
                         }
+                        continue;
                     } else {
                         s.extend(&bytes[i..i + open_len]);
                         i += open_len;
@@ -2869,6 +2925,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 || in_quoted.is_some()
                 || in_verbatim
                 || in_interp_verbatim.is_some()
+                || in_interp_regular.is_some()
                 || in_triple_fs.is_some()
                 || in_cs_raw.is_some()
                 || in_text_block.is_some()
@@ -2888,6 +2945,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             || in_quoted.is_some()
             || in_verbatim
             || in_interp_verbatim.is_some()
+            || in_interp_regular.is_some()
             || in_triple_fs.is_some()
             || in_cs_raw.is_some()
             || in_text_block.is_some()
@@ -3270,13 +3328,15 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 }
                 if c == '$' && chars.get(i + 1) == Some(&'"') && chars.get(i + 2) != Some(&'"') {
                     // Interpolated $"...": spaces inside are
-                    // content, holes scanned as code.
-                    if let Some(end) = csharp_string_end(&chars, i + 2, 2, 0, true, 0) {
-                        collapsed.extend(&chars[i..end]);
-                        last_space = false;
-                        i = end;
-                        continue;
-                    }
+                    // content, holes scanned as code. An
+                    // unterminated body (hole spanning lines)
+                    // runs to end of line.
+                    let end =
+                        csharp_string_end(&chars, i + 2, 2, 0, true, 0).unwrap_or(chars.len());
+                    collapsed.extend(&chars[i..end]);
+                    last_space = false;
+                    i = end;
+                    continue;
                 }
                 if c == '\'' && rust_lifetime(&chars, i) {
                     collapsed.push(c);
@@ -3399,6 +3459,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             || in_quoted.is_some()
             || in_verbatim
             || in_interp_verbatim.is_some()
+            || in_interp_regular.is_some()
             || in_triple_fs.is_some()
             || in_cs_raw.is_some()
             || in_text_block.is_some()
@@ -5104,6 +5165,26 @@ mod tests {
         assert_eq!(
             minify_code(fs, "fsharp"),
             "let s = $\"\"\"\n{dict[$\"\"\"\ninner // not comment\n\"\"\"]} tail // not comment\nend\"\"\"\nlet x = 1\n"
+        );
+    }
+
+    #[test]
+    fn minify_multiline_regular_interpolated_holes_keep_nested_strings() {
+        // A hole spanning lines in a regular C#/F# $"..." string
+        // (C# 11) fell through to plain quote handling, so the
+        // nested string in the hole closed the outer string early
+        // and `tail // not comment` was truncated at the `//`,
+        // losing the closing quote. Holes are now tracked as
+        // code across lines, like verbatim/raw bodies.
+        let cs = "var s = $\"url {\n    dict[\"a // b\"]\n} tail // not comment\"; // real comment\nvar x = 1; // real comment\n";
+        assert_eq!(
+            minify_code(cs, "csharp"),
+            "var s = $\"url {\n    dict[\"a // b\"]\n} tail // not comment\";\nvar x = 1;\n"
+        );
+        let fs = "let s = $\"url {\n    dict[\"a // b\"]\n} tail // not comment\" // real comment\nlet x = 1 // real comment\n";
+        assert_eq!(
+            minify_code(fs, "fsharp"),
+            "let s = $\"url {\n    dict[\"a // b\"]\n} tail // not comment\"\nlet x = 1\n"
         );
     }
 
