@@ -1056,6 +1056,169 @@ fn strip_erlang_comments(line: &str, triple: &mut bool) -> String {
     line.to_string()
 }
 
+/// End index (just past the closing quote) of a Nim string body
+/// starting at `i` (the opening `"`). Raw/generalized strings
+/// escape a quote by doubling it (`""`); plain strings use
+/// backslash escapes.
+fn nim_string_end(chars: &[char], i: usize, raw: bool) -> usize {
+    let mut j = i + 1;
+    while j < chars.len() {
+        match chars[j] {
+            '\\' if !raw => j += 2,
+            '"' if raw && chars.get(j + 1) == Some(&'"') => j += 2,
+            '"' => return j + 1,
+            _ => j += 1,
+        }
+    }
+    chars.len()
+}
+
+/// Strip Nim comments from a line: `#` line comments and nested
+/// `#[ ... ]#` / `##[ ... ]##` block comments (state in
+/// `block` = (depth, doc)). `#` inside strings (plain, raw
+/// `r"..."`, generalized `fmt"..."`), char literals (`'#'`)
+/// and backtick identifiers is content. A `"""` opener sets
+/// `triple`; the caller keeps body lines verbatim until the
+/// closing triple. Anything unterminated keeps the rest.
+fn strip_nim_comments(line: &str, block: &mut (usize, bool), triple: &mut bool) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<char> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if block.0 > 0 {
+            if chars[i] == '#' && chars.get(i + 1) == Some(&'[') {
+                block.0 += 1;
+                i += 2;
+            } else if chars[i] == ']' && chars.get(i + 1) == Some(&'#') {
+                block.0 -= 1;
+                i += 2;
+                if block.0 == 0 && block.1 && chars.get(i) == Some(&'#') {
+                    i += 1;
+                }
+                if block.0 == 0 {
+                    block.1 = false;
+                    // Do not glue tokens either side of the block.
+                    let prev_ok = out
+                        .last()
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_');
+                    let next_ok = chars
+                        .get(i)
+                        .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_');
+                    if prev_ok && next_ok {
+                        out.push(' ');
+                    }
+                }
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        let c = chars[i];
+        if c == '#' {
+            if chars.get(i + 1) == Some(&'[') {
+                *block = (1, false);
+                i += 2;
+                continue;
+            }
+            if chars.get(i + 1) == Some(&'#') && chars.get(i + 2) == Some(&'[') {
+                *block = (1, true);
+                i += 3;
+                continue;
+            }
+            break;
+        }
+        if c == '"' && chars.get(i + 1) == Some(&'"') && chars.get(i + 2) == Some(&'"') {
+            let mut k = i + 3;
+            let mut closed = None;
+            while k + 2 < chars.len() {
+                if chars[k] == '"' && chars[k + 1] == '"' && chars[k + 2] == '"' {
+                    closed = Some(k + 3);
+                    break;
+                }
+                k += 1;
+            }
+            match closed {
+                Some(end) => {
+                    out.extend(&chars[i..end]);
+                    i = end;
+                }
+                None => {
+                    *triple = true;
+                    out.extend(&chars[i..]);
+                    i = chars.len();
+                }
+            }
+            continue;
+        }
+        if c == '"' {
+            let end = nim_string_end(&chars, i, false);
+            out.extend(&chars[i..end]);
+            i = end;
+            continue;
+        }
+        if c.is_ascii_alphabetic() || c == '_' {
+            // Identifier; one glued to a quote is a generalized
+            // string literal (`r"..."`, `fmt"..."`, `re"""..."""`).
+            let start = i;
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            out.extend(&chars[start..i]);
+            if chars.get(i) == Some(&'"') {
+                let raw = chars[start..i].iter().collect::<String>() == "r"
+                    || chars[start..i].iter().collect::<String>() == "R";
+                if chars.get(i + 1) == Some(&'"') && chars.get(i + 2) == Some(&'"') {
+                    let mut k = i + 3;
+                    let mut closed = None;
+                    while k + 2 < chars.len() {
+                        if chars[k] == '"' && chars[k + 1] == '"' && chars[k + 2] == '"' {
+                            closed = Some(k + 3);
+                            break;
+                        }
+                        k += 1;
+                    }
+                    match closed {
+                        Some(end) => {
+                            out.extend(&chars[i..end]);
+                            i = end;
+                        }
+                        None => {
+                            *triple = true;
+                            out.extend(&chars[i..]);
+                            i = chars.len();
+                        }
+                    }
+                } else {
+                    let end = nim_string_end(&chars, i, raw);
+                    out.extend(&chars[i..end]);
+                    i = end;
+                }
+            }
+            continue;
+        }
+        if c == '\'' || c == '`' {
+            // Char literal ('#', '\'') or backtick identifier.
+            let mut j = i + 1;
+            while j < chars.len() {
+                match chars[j] {
+                    '\\' if c == '\'' => j += 2,
+                    x if x == c => {
+                        j += 1;
+                        break;
+                    }
+                    _ => j += 1,
+                }
+            }
+            out.extend(&chars[i..j.min(chars.len())]);
+            i = j;
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out.iter().collect::<String>().trim_end().to_string()
+}
+
 /// Strip a trailing `#` comment from a hash-language line, keeping
 /// `#` inside quotes and `#` glued to a word (URL fragments, shell
 /// `${var#pat}`). `triple` carries Python/Julia `"""`/`'''` state
@@ -2857,6 +3020,11 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     // strings/sigils keep their bodies verbatim.
     let erlang_lang = matches!(lang_lower.as_str(), "erlang" | "erl");
     let mut erlang_triple = false;
+    // Nim: `#` line comments and nested `#[ ... ]#` blocks;
+    // triple-quoted strings keep their bodies verbatim.
+    let nim_lang = lang_lower == "nim";
+    let mut nim_block: (usize, bool) = (0, false);
+    let mut nim_triple = false;
     let mut ps_block = false;
     let mut ps_here: Option<char> = None;
     // Perl: POD blocks (`=head1` ... `=cut`) are documentation,
@@ -2969,6 +3137,32 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 continue;
             }
             let stripped = strip_erlang_comments(line, &mut erlang_triple);
+            if stripped.trim().is_empty() {
+                continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if nim_lang {
+            if nim_triple {
+                if let Some(pos) = raw.find("\"\"\"") {
+                    nim_triple = false;
+                    let (body, rest) = raw.split_at(pos + 3);
+                    let stripped = strip_nim_comments(rest, &mut nim_block, &mut nim_triple);
+                    out_lines.push(format!("{body}{stripped}"));
+                } else {
+                    out_lines.push(raw.to_string());
+                }
+                continue;
+            }
+            if nim_block.0 == 0 && line.trim_start().starts_with("#!") {
+                out_lines.push(line.to_string());
+                continue;
+            }
+            if line.trim().is_empty() {
+                continue;
+            }
+            let stripped = strip_nim_comments(line, &mut nim_block, &mut nim_triple);
             if stripped.trim().is_empty() {
                 continue;
             }
@@ -6597,6 +6791,21 @@ mod tests {
         assert_eq!(
             minify_code(erl, "erlang"),
             "-module(demo).\ns() -> \"keep % // this\".\na() -> 'atom%name'.\nc() -> $%.\nd() -> ~s(keep % this).\ne() -> \"\"\"\n  body % keep\n\n  more\n  \"\"\" ++ \"x\".\nf() -> 1.\n"
+        );
+    }
+
+    #[test]
+    fn minify_nim_hash_and_block_comments() {
+        // Nim `#`/`#[ ]#` comments were kept, so commented Nim
+        // saved nothing. `#` in strings (plain, raw, generalized),
+        // char literals and backtick identifiers is content;
+        // block comments nest, triple-quoted bodies stay
+        // verbatim, and code after a closing triple/block is
+        // processed normally.
+        let nim = "# module\necho \"keep # this\" # tail\n#[ outer\n#[ inner ]#\nstill comment ]#\necho r\"raw # \"\"q\"\"\" # tail\nlet c = '#'\nlet `a#b` = 1 # tail\nlet s = \"\"\"\n  body # keep\n\n  more\"\"\" & \"x\" # tail\necho fmt\"hi {name} # !\" # tail\n##[ doc\nblock ]##\necho 2\n";
+        assert_eq!(
+            minify_code(nim, "nim"),
+            "echo \"keep # this\"\necho r\"raw # \"\"q\"\"\"\nlet c = '#'\nlet `a#b` = 1\nlet s = \"\"\"\n  body # keep\n\n  more\"\"\" & \"x\"\necho fmt\"hi {name} # !\"\necho 2\n"
         );
     }
 

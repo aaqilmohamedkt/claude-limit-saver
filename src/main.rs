@@ -457,6 +457,7 @@ fn lang_of(args: &[String], text: &str) -> String {
             "r" => Some("r"),
             "ex" | "exs" => Some("elixir"),
             "erl" | "hrl" => Some("erlang"),
+            "nim" | "nims" | "nimble" => Some("nim"),
             "jl" => Some("julia"),
             "ps1" | "psm1" => Some("powershell"),
             "mk" => Some("make"),

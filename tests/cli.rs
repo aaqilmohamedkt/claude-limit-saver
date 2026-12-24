@@ -1295,3 +1295,22 @@ fn code_erlang_percent_comments_and_triples() {
         "-module(demo).\ns() -> \"keep % this\".\ne() -> \"\"\"\n  body % keep\n\n  \"\"\".\n"
     );
 }
+
+#[test]
+fn code_nim_hash_and_block_comments() {
+    // .nim infers nim: # and #[ ]# comments are dropped,
+    // triple-quoted bodies stay verbatim.
+    let path = std::env::temp_dir().join("clsaver-nim-test.nim");
+    std::fs::write(
+        &path,
+        "# mod\necho \"keep # this\" # tail\n#[ block\nstill ]#\nlet s = \"\"\"\n  body # keep\n\n  \"\"\" # tail\necho 1\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "echo \"keep # this\"\nlet s = \"\"\"\n  body # keep\n\n  \"\"\"\necho 1\n"
+    );
+}
