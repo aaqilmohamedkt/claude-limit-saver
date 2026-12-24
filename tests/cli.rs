@@ -1606,3 +1606,22 @@ fn code_sas_comments_inferred_from_extension() {
         "data x; z = a * b;\ntitle \"keep * this ;\";\nrun;\n"
     );
 }
+
+#[test]
+fn code_stata_comments_inferred_from_extension() {
+    // .do infers Stata: leading-`*` line comments dropped,
+    // multiplication and markers in strings kept.
+    let path = std::env::temp_dir().join("clsaver-stata-test.do");
+    std::fs::write(
+        &path,
+        "* header\nuse auto, clear // open\ngen x = a * b\nlabel var x \"* keep // this\"\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "use auto, clear\ngen x = a * b\nlabel var x \"* keep // this\"\n"
+    );
+}

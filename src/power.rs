@@ -4404,6 +4404,144 @@ fn strip_sas_comments(line: &str, st: &mut SasState) -> String {
     out.iter().collect::<String>().trim_end().to_string()
 }
 
+/// Strip Stata comments from one line: a `*` as the first
+/// non-blank character comments out the line (unless the
+/// previous line ended in a `///` continuation, where a
+/// leading `*` is multiplication), `//` comments out the
+/// rest of the line, and `/* ... */` blocks (which nest in
+/// Stata, and may span lines; `block` carries the depth) are
+/// dropped. A `///` continuation keeps its marker but drops
+/// the comment text after it, so the joined command stays
+/// joined; `continued` records it for the next line. Markers
+/// inside `"..."` strings, compound-quoted `` `"..."' ``
+/// strings (which nest) and `` `name' `` macro references
+/// are content. Removing a block must not glue tokens.
+fn strip_stata_comments(line: &str, block: &mut usize, continued: &mut bool) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<char> = Vec::new();
+    let mut i = 0;
+    let was_continued = *continued;
+    *continued = false;
+    // Leading `*` line comment (not inside a block comment,
+    // and not a multiplication on a `///` continuation line).
+    if *block == 0 && !was_continued {
+        let first = chars.iter().position(|c| !c.is_whitespace());
+        if let Some(f) = first {
+            if chars[f] == '*' {
+                return String::new();
+            }
+        }
+    }
+    let mut skip_spaces = false;
+    while i < chars.len() {
+        let c = chars[i];
+        if *block > 0 {
+            if c == '/' && chars.get(i + 1) == Some(&'*') {
+                *block += 1;
+                i += 2;
+            } else if c == '*' && chars.get(i + 1) == Some(&'/') {
+                *block -= 1;
+                i += 2;
+                if *block == 0 {
+                    if out.iter().all(|p| p.is_whitespace()) {
+                        out.clear();
+                        skip_spaces = true;
+                    } else if out.last().is_some_and(|p| !p.is_whitespace())
+                        && chars.get(i).is_some_and(|n| !n.is_whitespace())
+                    {
+                        out.push(' ');
+                    }
+                }
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if skip_spaces && c.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        skip_spaces = false;
+        if c == '/' && chars.get(i + 1) == Some(&'/') {
+            if chars.get(i + 2) == Some(&'/') {
+                // `///` continuation: keep the marker, drop the
+                // comment text, join the next line.
+                while out.last().is_some_and(|p| p.is_whitespace()) {
+                    out.pop();
+                }
+                if !out.is_empty() {
+                    out.push(' ');
+                }
+                out.extend(['/', '/', '/']);
+                *continued = true;
+            } else {
+                while out.last().is_some_and(|p| p.is_whitespace()) {
+                    out.pop();
+                }
+            }
+            break;
+        }
+        if c == '/' && chars.get(i + 1) == Some(&'*') {
+            while out.last().is_some_and(|p| p.is_whitespace()) {
+                out.pop();
+            }
+            *block = 1;
+            i += 2;
+            continue;
+        }
+        if c == '`' && chars.get(i + 1) == Some(&'"') {
+            // Compound-quoted string `" ... "' (nests).
+            let mut depth = 0usize;
+            while i < chars.len() {
+                if chars[i] == '`' && chars.get(i + 1) == Some(&'"') {
+                    depth += 1;
+                    out.extend(['`', '"']);
+                    i += 2;
+                } else if chars[i] == '"' && chars.get(i + 1) == Some(&'\'') {
+                    depth -= 1;
+                    out.extend(['"', '\'']);
+                    i += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    out.push(chars[i]);
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if c == '`' {
+            // Macro reference `name' : copy to the closing tick.
+            out.push(c);
+            i += 1;
+            while i < chars.len() {
+                out.push(chars[i]);
+                i += 1;
+                if chars[i - 1] == '\'' {
+                    break;
+                }
+            }
+            continue;
+        }
+        if c == '"' {
+            out.push(c);
+            i += 1;
+            while i < chars.len() {
+                out.push(chars[i]);
+                i += 1;
+                if chars[i - 1] == '"' {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out.iter().collect::<String>().trim_end().to_string()
+}
+
 /// Strip Forth comments from one line: a standalone `\` token
 /// comments out the rest of the line and a standalone `(`
 /// token starts a comment ending at the next `)` (which may be
@@ -5219,6 +5357,12 @@ pub fn minify_code(code: &str, lang: &str) -> String {
         at_start: true,
         ..SasState::default()
     };
+    // Stata: leading-`*` line, `//` and nested `/* ... */`
+    // comments; markers in strings/macros are content and a
+    // `///` continuation keeps its marker.
+    let stata_lang = lang_lower == "stata";
+    let mut stata_block = 0usize;
+    let mut stata_continued = false;
     let mut ps_block = false;
     let mut ps_here: Option<char> = None;
     // Perl: POD blocks (`=head1` ... `=cut`) are documentation,
@@ -5491,6 +5635,17 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             }
             let stripped = strip_sas_comments(line, &mut sas_state);
             if stripped.trim().is_empty() && sas_state.string.is_none() {
+                continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if stata_lang {
+            if line.trim().is_empty() && stata_block == 0 {
+                continue;
+            }
+            let stripped = strip_stata_comments(line, &mut stata_block, &mut stata_continued);
+            if stripped.trim().is_empty() {
                 continue;
             }
             out_lines.push(stripped);
@@ -9506,6 +9661,22 @@ mod tests {
         assert_eq!(
             minify_code(sas, "sas"),
             "data x; set y; z = a * b;\nw = a\n  * b;\ntitle \"keep * this ;\"; t = 'it''s * ok ;';\nrun;\ndata d; input a $; datalines;\n* not a comment ;\n;\nrun;\n"
+        );
+    }
+
+    #[test]
+    fn minify_stata_star_comments_keep_strings_and_continuations() {
+        // Stata was an unknown language, so leading-`*` line
+        // comments were kept whole. They strip (as do `//` and
+        // nested `/* ... */` blocks), markers inside strings,
+        // compound quotes and macro references are content, a
+        // `///` continuation keeps its marker but drops its
+        // comment text, and a leading `*` on the continued line
+        // stays multiplication.
+        let stata = "* load data\n  * indented note\nuse auto, clear // open it\ngen x = a * b /* scale /* nested */ done */ + 1\nlabel var x \"* not comment // keep\"\nlocal s `\"keep // this\"'\ndisplay `s'\nregress y x /// controls\n    * z\n/* multi\nline */ summarize\n";
+        assert_eq!(
+            minify_code(stata, "stata"),
+            "use auto, clear\ngen x = a * b + 1\nlabel var x \"* not comment // keep\"\nlocal s `\"keep // this\"'\ndisplay `s'\nregress y x ///\n    * z\nsummarize\n"
         );
     }
 
