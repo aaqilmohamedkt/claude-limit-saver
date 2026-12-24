@@ -3719,6 +3719,47 @@ fn strip_pascal_comments(line: &str, block: &mut Option<bool>) -> String {
     out.iter().collect::<String>().trim_end().to_string()
 }
 
+/// Strip Fortran `!` comments from a line, keeping `!` inside
+/// `'...'` and `"..."` strings (doubled quote is an escaped
+/// quote; strings do not span lines without a continuation).
+/// `!$omp`/`!$acc` sentinel directives change what compiles, so
+/// a line whose first non-space characters are `!$` is kept
+/// verbatim. `/=` and other operators are untouched.
+fn strip_fortran_comments(line: &str) -> String {
+    if line.trim_start().starts_with("!$") {
+        return line.trim_end().to_string();
+    }
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<char> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '!' => break,
+            q @ ('\'' | '"') => {
+                out.push(q);
+                i += 1;
+                while i < chars.len() {
+                    out.push(chars[i]);
+                    i += 1;
+                    if chars[i - 1] == q {
+                        if chars.get(i) == Some(&q) {
+                            out.push(q);
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out.iter().collect::<String>().trim_end().to_string()
+}
+
 /// Code-aware minification preserving semantics: strips comments
 /// (string-aware for //, /* */, trailing #, markup `<!-- -->` and OCaml `(* *)`;
 /// JS regex literals, Rust raw strings, PHP heredocs, CSS
@@ -3915,6 +3956,12 @@ pub fn minify_code(code: &str, lang: &str) -> String {
         "pascal" | "delphi" | "objectpascal" | "fpc" | "pas" | "pp"
     );
     let mut pascal_block: Option<bool> = None;
+    // Fortran: `!` comments; `!$omp` sentinel directives kept,
+    // markers inside '...'/"..." strings are content.
+    let fortran_lang = matches!(
+        lang_lower.as_str(),
+        "fortran" | "f90" | "f95" | "f03" | "f08" | "f18"
+    );
     let mut ps_block = false;
     let mut ps_here: Option<char> = None;
     // Perl: POD blocks (`=head1` ... `=cut`) are documentation,
@@ -4127,6 +4174,17 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 continue;
             }
             let stripped = strip_pascal_comments(line, &mut pascal_block);
+            if stripped.trim().is_empty() {
+                continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if fortran_lang {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let stripped = strip_fortran_comments(line);
             if stripped.trim().is_empty() {
                 continue;
             }
@@ -7842,6 +7900,18 @@ mod tests {
         assert_eq!(
             minify_code(pas, "pascal"),
             "program Demo;\n{$IFDEF DEBUG}\nvar s: string = 'keep { this } (* and *) // it''s';\nwriteln(s);\nvar x: Integer = a b;\n(*$R *.res*)\nend.\n"
+        );
+    }
+
+    #[test]
+    fn minify_fortran_bang_comments_keep_strings() {
+        // Fortran `!` comments were kept (unknown language).
+        // Markers inside strings (doubled-quote escapes) are
+        // content and `!$omp` directives stay verbatim.
+        let f90 = "! comment\nprogram demo ! tail\n!$omp parallel do\n  character(len=*) :: s = \"keep ! this\" ! tail\n  character(len=*) :: t = 'it''s ! here'\n  logical :: ok = a /= b ! tail\nend program demo\n";
+        assert_eq!(
+            minify_code(f90, "fortran"),
+            "program demo\n!$omp parallel do\n  character(len=*) :: s = \"keep ! this\"\n  character(len=*) :: t = 'it''s ! here'\n  logical :: ok = a /= b\nend program demo\n"
         );
     }
 

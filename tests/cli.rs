@@ -1406,3 +1406,21 @@ fn code_pascal_brace_comments() {
         "program Demo;\nvar s: string = 'keep { this }';\nbegin writeln(s);  end.\n"
     );
 }
+
+#[test]
+fn code_fortran_bang_comments() {
+    // .f90 infers fortran: `!` comments are dropped string-aware.
+    let path = std::env::temp_dir().join("clsaver-fortran-test.f90");
+    std::fs::write(
+        &path,
+        "! comment\nprogram demo ! tail\n  print *, \"keep ! this\"\nend program demo\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "program demo\n  print *, \"keep ! this\"\nend program demo\n"
+    );
+}
