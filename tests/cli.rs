@@ -1903,3 +1903,22 @@ fn code_factor_comments_inferred_from_extension() {
         ": sq ( x -- y ) dup * ;\n\"keep ! this\" print\n"
     );
 }
+
+#[test]
+fn code_rebol_comments_inferred_from_extension() {
+    // .red infers Rebol/Red: `;` comments dropped,
+    // markers in strings kept.
+    let path = std::env::temp_dir().join("clsaver-rebol-test.red");
+    std::fs::write(
+        &path,
+        "; header\nprint \"keep ; this\" ; tail\nmsg: {brace ; keep} print msg\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "print \"keep ; this\"\nmsg: {brace ; keep} print msg\n"
+    );
+}

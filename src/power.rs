@@ -4925,6 +4925,89 @@ fn strip_factor_comments(line: &str, triple: &mut bool) -> String {
     out.iter().collect::<String>().trim_end().to_string()
 }
 
+/// Strip a Rebol/Red `;` line comment. Markers inside
+/// `"..."` strings and `#"c"` character literals (`^`
+/// escapes the next character, so `^"` does not end a
+/// string), `{...}` brace strings (nested, may span
+/// lines, carried in `brace_depth`), `#{...}` binaries
+/// and `<...>` tags are content. An unterminated string
+/// keeps the rest of the line.
+fn strip_rebol_comments(line: &str, brace_depth: &mut usize) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<char> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if *brace_depth > 0 {
+            // Brace-string body is verbatim; `^` escapes the
+            // next character so `^}` does not close it.
+            out.push(chars[i]);
+            if chars[i] == '^' && i + 1 < chars.len() {
+                out.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            match chars[i] {
+                '{' => *brace_depth += 1,
+                '}' => *brace_depth -= 1,
+                _ => {}
+            }
+            i += 1;
+            continue;
+        }
+        match chars[i] {
+            ';' => break,
+            '{' => {
+                *brace_depth = 1;
+                out.push(chars[i]);
+                i += 1;
+            }
+            '"' => {
+                // Quoted string, or the body of a `#"c"`
+                // character literal (same `^` escapes).
+                out.push(chars[i]);
+                i += 1;
+                while i < chars.len() {
+                    out.push(chars[i]);
+                    i += 1;
+                    if chars[i - 1] == '^' && i < chars.len() {
+                        out.push(chars[i]);
+                        i += 1;
+                    } else if chars[i - 1] == '"' {
+                        break;
+                    }
+                }
+            }
+            '<' if chars
+                .get(i + 1)
+                .is_some_and(|c| c.is_alphabetic() || *c == '/' || *c == '!')
+                && chars[i..].contains(&'>') =>
+            {
+                // A `<...>` tag is one value; a `;` inside
+                // it (e.g. an attribute) is content. A bare
+                // `<` comparison has no glued letter/`>`.
+                while i < chars.len() {
+                    out.push(chars[i]);
+                    i += 1;
+                    if chars[i - 1] == '>' {
+                        break;
+                    }
+                }
+            }
+            _ => {
+                out.push(chars[i]);
+                i += 1;
+            }
+        }
+    }
+    if *brace_depth > 0 {
+        // Inside a brace string the line is content,
+        // trailing spaces included.
+        out.iter().collect()
+    } else {
+        out.iter().collect::<String>().trim_end().to_string()
+    }
+}
+
 fn strip_turing_comments(line: &str, block: &mut bool) -> String {
     let chars: Vec<char> = line.chars().collect();
     let mut out: Vec<char> = Vec::new();
@@ -6519,6 +6602,12 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     // and `CHAR:` literals are content, `set!` stays code.
     let factor_lang = lang_lower == "factor";
     let mut factor_triple = false;
+    // Rebol/Red: `;` line comments; markers in strings
+    // (`^` escapes), brace strings, character literals
+    // and tags are content. `.r` is not inferred (also
+    // R); use `--lang rebol` for those files.
+    let rebol_lang = matches!(lang_lower.as_str(), "rebol" | "red");
+    let mut rebol_brace = 0usize;
     let mut q_block = false;
     // SAS: `* ... ;` / `%* ... ;` statement and `/* ... */`
     // block comments; markers in strings and DATALINES data
@@ -6961,6 +7050,18 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             let was_triple = factor_triple;
             let stripped = strip_factor_comments(line, &mut factor_triple);
             if stripped.trim().is_empty() && !was_triple {
+                continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if rebol_lang {
+            if line.trim().is_empty() && rebol_brace == 0 {
+                continue;
+            }
+            let was_brace = rebol_brace > 0;
+            let stripped = strip_rebol_comments(line, &mut rebol_brace);
+            if stripped.trim().is_empty() && !was_brace {
                 continue;
             }
             out_lines.push(stripped);
@@ -11214,6 +11315,19 @@ mod tests {
         assert_eq!(
             minify_code(f, "factor"),
             "USE: math ;\n: sq ( x -- y ) dup * ;\n\"keep ! this \\\"q\\\"\" print CHAR: ! emit set!\n\"\"\"multi ! keep\nline ! keep\"\"\" print\n"
+        );
+    }
+
+    #[test]
+    fn minify_rebol_semicolon_comments_keep_strings() {
+        // Rebol/Red was an unknown language, so `;`
+        // comments were kept. They strip, while markers
+        // in strings, brace strings, character literals
+        // and tags are content.
+        let r = "REBOL [Title: \"Hi ; keep\"]\n; header\nprint \"keep ; this ^\"q^\"\" ; tail\nmsg: {brace ; {nested} keep\nline ; keep} print msg ; tail2\nc: #\";\" tag: <a href=\"x;y\"> print c ; tail3\n";
+        assert_eq!(
+            minify_code(r, "rebol"),
+            "REBOL [Title: \"Hi ; keep\"]\nprint \"keep ; this ^\"q^\"\"\nmsg: {brace ; {nested} keep\nline ; keep} print msg\nc: #\";\" tag: <a href=\"x;y\"> print c\n"
         );
     }
 
