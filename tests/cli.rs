@@ -786,6 +786,26 @@ fn code_keeps_shell_heredoc_body_verbatim() {
 }
 
 #[test]
+fn code_keeps_python_fstring_nested_quotes() {
+    // .py infers python: a nested same-quote string inside an
+    // f-string hole (Python 3.12) keeps its `#`; the real trailing
+    // comment goes.
+    let path = std::env::temp_dir().join("clsaver-fstring-test.py");
+    std::fs::write(
+        &path,
+        "x = f\"{d[\"a # b\"]}\"  # comment\nprint(x) # tail\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "x = f\"{d[\"a # b\"]}\"\nprint(x)\n"
+    );
+}
+
+#[test]
 fn code_strips_html_comments_keeps_urls_and_pre() {
     // .html infers html: <!-- --> comments go, unquoted
     // href=http://... and <pre> bodies stay verbatim.

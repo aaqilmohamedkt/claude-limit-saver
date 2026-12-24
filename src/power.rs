@@ -378,18 +378,173 @@ fn js_template_end(chars: &[char], start: usize) -> Option<usize> {
     stack.is_empty().then_some(end)
 }
 
+/// If a Python string prefix (`f`, `rf`, `rb`, `u`, …) starts at
+/// `i`, return (is_fstring, is_raw, quote index). A prefix glued
+/// to an identifier (`xf"…"`) is not a string opener.
+fn python_string_prefix(chars: &[char], i: usize) -> Option<(bool, bool, usize)> {
+    if i > 0 && (chars[i - 1].is_alphanumeric() || chars[i - 1] == '_') {
+        return None;
+    }
+    let (mut is_f, mut is_raw, mut j) = (false, false, i);
+    while j < chars.len() && j - i < 3 {
+        match chars[j] {
+            'f' | 'F' => is_f = true,
+            'r' | 'R' => is_raw = true,
+            'b' | 'B' | 'u' | 'U' => {}
+            _ => break,
+        }
+        j += 1;
+    }
+    (j > i && matches!(chars.get(j), Some('"' | '\''))).then_some((is_f, is_raw, j))
+}
+
+/// Scan a Python string whose opening quote is at `start`, return
+/// the index just past its close (or `chars.len()` if it does not
+/// close on this line). F-string `{...}` holes are scanned as code
+/// (Python 3.12 allows the outer quote inside a hole:
+/// `f"{d["a # b"]}"`), with nested strings/f-strings, `{{`/`}}`
+/// literals and a format-spec tail after a top-level `:` where
+/// quotes are literal. `depth` caps nesting so pathological input
+/// keeps the rest of the line instead of overflowing the stack.
+fn python_string_end(
+    chars: &[char],
+    start: usize,
+    is_f: bool,
+    is_raw: bool,
+    depth: usize,
+) -> usize {
+    let q = chars[start];
+    let triple = chars.get(start + 1) == Some(&q) && chars.get(start + 2) == Some(&q);
+    let mut i = start + if triple { 3 } else { 1 };
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\\' && (!is_raw || chars.get(i + 1) == Some(&q)) {
+            i += 2;
+            continue;
+        }
+        if triple {
+            if c == q && chars.get(i + 1) == Some(&q) && chars.get(i + 2) == Some(&q) {
+                return i + 3;
+            }
+        } else if c == q {
+            return i + 1;
+        }
+        if is_f && (c == '{' || c == '}') {
+            if chars.get(i + 1) == Some(&c) {
+                i += 2;
+                continue;
+            }
+            if c == '}' {
+                i += 1;
+                continue;
+            }
+            // Replacement field: scan as code to its matching `}`.
+            if depth >= 64 {
+                return chars.len();
+            }
+            let (mut braces, mut brackets, mut in_spec) = (1usize, 0usize, false);
+            i += 1;
+            while i < chars.len() && braces > 0 {
+                let h = chars[i];
+                if in_spec {
+                    // Format spec: quotes are literal, only a
+                    // nested `{...}` field or the closing `}`
+                    // is syntax.
+                    match h {
+                        '{' => {
+                            braces += 1;
+                            in_spec = false;
+                        }
+                        '}' => braces -= 1,
+                        _ => {}
+                    }
+                    i += 1;
+                    continue;
+                }
+                if let Some((nf, nr, nq)) = python_string_prefix(chars, i) {
+                    i = python_string_end(chars, nq, nf, nr, depth + 1);
+                    continue;
+                }
+                match h {
+                    '"' | '\'' => {
+                        i = python_string_end(chars, i, false, false, depth + 1);
+                        continue;
+                    }
+                    '{' => braces += 1,
+                    '}' => braces -= 1,
+                    '(' | '[' => brackets += 1,
+                    ')' | ']' => brackets = brackets.saturating_sub(1),
+                    ':' if braces == 1
+                        && brackets == 0
+                        && chars.get(i + 1) != Some(&'=')
+                        && chars.get(i + 1) != Some(&':') =>
+                    {
+                        in_spec = true;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    chars.len()
+}
+
 /// Strip a trailing `#` comment from a hash-language line, keeping
 /// `#` inside quotes and `#` glued to a word (URL fragments, shell
 /// `${var#pat}`). `triple` carries Python/Julia `"""`/`'''` state
-/// across lines so docstring contents are never touched. Anything
+/// across lines so docstring contents are never touched; the bool
+/// marks a Python f-string triple, whose holes are code. Anything
 /// ambiguous (unterminated quote) keeps the rest of the line.
-fn strip_hash_comment(line: &str, triple: &mut Option<char>) -> String {
+fn strip_hash_comment(line: &str, triple: &mut Option<(char, bool)>, python: bool) -> String {
     let chars: Vec<char> = line.chars().collect();
     let mut quote: Option<char> = None;
     let mut i = 0;
     while i < chars.len() {
         let c = chars[i];
-        if let Some(q) = *triple {
+        if let Some((q, is_f)) = *triple {
+            if python && is_f {
+                // Resume the f-string scan from a synthetic opener
+                // state: scan the rest as string body by checking
+                // for holes/close directly.
+                if c == '\\' {
+                    i += 2;
+                    continue;
+                }
+                if c == q && chars.get(i + 1) == Some(&q) && chars.get(i + 2) == Some(&q) {
+                    *triple = None;
+                    i += 3;
+                    continue;
+                }
+                if c == '{' && chars.get(i + 1) != Some(&'{') {
+                    // Hole on a continuation line: reuse the string
+                    // scanner on a wrapped view is overkill; scan
+                    // braces with nested strings inline.
+                    let (mut braces, mut j) = (1usize, i + 1);
+                    while j < chars.len() && braces > 0 {
+                        if let Some((nf, nr, nq)) = python_string_prefix(&chars, j) {
+                            j = python_string_end(&chars, nq, nf, nr, 1);
+                            continue;
+                        }
+                        match chars[j] {
+                            '"' | '\'' => {
+                                j = python_string_end(&chars, j, false, false, 1);
+                                continue;
+                            }
+                            '{' => braces += 1,
+                            '}' => braces -= 1,
+                            _ => {}
+                        }
+                        j += 1;
+                    }
+                    i = j;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
             if c == q && chars.get(i + 1) == Some(&q) && chars.get(i + 2) == Some(&q) {
                 *triple = None;
                 i += 3;
@@ -409,8 +564,29 @@ fn strip_hash_comment(line: &str, triple: &mut Option<char>) -> String {
             i += 1;
             continue;
         }
+        if python {
+            if let Some((is_f, is_raw, q_at)) = python_string_prefix(&chars, i) {
+                let q = chars[q_at];
+                let is_triple = chars.get(q_at + 1) == Some(&q) && chars.get(q_at + 2) == Some(&q);
+                let end = python_string_end(&chars, q_at, is_f, is_raw, 0);
+                if is_triple && end >= chars.len() {
+                    // Unterminated triple: body continues next line
+                    // (unless it closed exactly at end of line,
+                    // which the scan cannot distinguish; a closing
+                    // triple at EOL is the common case, so check).
+                    let closes_at_eol = chars.len() >= 3
+                        && chars[chars.len() - 3..] == [q, q, q]
+                        && chars.len() > q_at + 3;
+                    if !closes_at_eol {
+                        *triple = Some((q, is_f));
+                    }
+                }
+                i = end;
+                continue;
+            }
+        }
         if (c == '"' || c == '\'') && chars.get(i + 1) == Some(&c) && chars.get(i + 2) == Some(&c) {
-            *triple = Some(c);
+            *triple = Some((c, false));
             i += 3;
             continue;
         }
@@ -1949,7 +2125,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     let mut in_pragma = false;
     let mut out_lines: Vec<String> = Vec::new();
     let mut block_depth = 0usize;
-    let mut in_triple_quote: Option<char> = None;
+    let mut in_triple_quote: Option<(char, bool)> = None;
     let mut in_template = false;
     let mut js_template: Vec<JsTemplateFrame> = Vec::new();
     let mut in_raw: Option<usize> = None;
@@ -2005,7 +2181,11 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             let stripped = if line.trim_start().starts_with("#!") && in_triple_quote.is_none() {
                 line.to_string()
             } else {
-                strip_hash_comment(line, &mut in_triple_quote)
+                strip_hash_comment(
+                    line,
+                    &mut in_triple_quote,
+                    matches!(lang_lower.as_str(), "python" | "py"),
+                )
             };
             if stripped.trim().is_empty() && !was_in_triple {
                 continue;
@@ -5379,6 +5559,19 @@ mod tests {
         assert_eq!(
             minify_code(sh, "bash"),
             "#!/bin/bash\ncat <<EOF\nhello   world # not comment\n\nEOF\ncat <<-'SQL'\n\tselect '#x';\n\tSQL\ncat <<A; cat <<B\nbody # a\nA\nbody # b\nB\ngrep x <<< \"$y # keep\"\necho \"<<EOF\"\nn=$((x << y))\necho done\n"
+        );
+    }
+
+    #[test]
+    fn minify_python_fstring_holes_keep_nested_strings() {
+        // Python 3.12 f-string holes may reuse the outer quote:
+        // f"{d["a # b"]}" was truncated at the `#` inside the
+        // nested string. Holes are code (nested f-strings, format
+        // specs), {{/}} are literal, real comments still go.
+        let py = "x = f\"{d[\"a # b\"]}\"  # comment\ny = f'{d['k # v']}' # c2\nz = f\"{{lit}} {a} # text\" # real\nw = f\"{a:>{width}} {b!r}\" # c3\nv = rf\"{d[\"#\"]}\" # c4\nu = f\"{f'{d[\"#\"]}'}\" # c5\nt = f\"\"\"head {d[\"#\"]}\nbody # keep\n\ntail\"\"\" # c6\nprint(x) # tail\n";
+        assert_eq!(
+            minify_code(py, "python"),
+            "x = f\"{d[\"a # b\"]}\"\ny = f'{d['k # v']}'\nz = f\"{{lit}} {a} # text\"\nw = f\"{a:>{width}} {b!r}\"\nv = rf\"{d[\"#\"]}\"\nu = f\"{f'{d[\"#\"]}'}\"\nt = f\"\"\"head {d[\"#\"]}\nbody # keep\n\ntail\"\"\"\nprint(x)\n"
         );
     }
 
