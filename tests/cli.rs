@@ -1238,3 +1238,22 @@ fn code_perl_pod_heredoc_and_data() {
         "my $x = 1;\nmy $s = <<EOF;\nhello  # keep\n\nEOF\nprint $s;\n__DATA__\ndata  # keep\n\nmore\n"
     );
 }
+
+#[test]
+fn code_powershell_block_comments_and_here_strings() {
+    // .ps1 infers powershell: <# ... #> blocks are dropped and
+    // here-string bodies stay verbatim.
+    let path = std::env::temp_dir().join("clsaver-powershell-test.ps1");
+    std::fs::write(
+        &path,
+        "<# block\nstill comment #>\n$x = 1 # tail\n$msg = @\"\nhello # keep\n\nworld\n\"@\nWrite-Host $msg # done\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "$x = 1\n$msg = @\"\nhello # keep\n\nworld\n\"@\nWrite-Host $msg\n"
+    );
+}

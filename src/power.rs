@@ -594,6 +594,152 @@ fn strip_julia_comments(
     out.trim_end().to_string()
 }
 
+/// End index (past the closing quote, or end of line) of a
+/// PowerShell single-quoted string opening at `i`; `''` is an
+/// escaped quote and backslashes are literal.
+fn ps_single_end(chars: &[char], i: usize) -> usize {
+    let mut j = i + 1;
+    while j < chars.len() {
+        if chars[j] == '\'' {
+            if chars.get(j + 1) == Some(&'\'') {
+                j += 2;
+                continue;
+            }
+            return j + 1;
+        }
+        j += 1;
+    }
+    chars.len()
+}
+
+/// End index of a PowerShell double-quoted string opening at
+/// `i`: backtick escapes the next char, `""` is an escaped
+/// quote, and `$(...)` subexpressions are code whose nested
+/// strings must not close the outer string early.
+fn ps_double_end(chars: &[char], i: usize) -> usize {
+    let mut j = i + 1;
+    while j < chars.len() {
+        match chars[j] {
+            '`' => j += 2,
+            '"' if chars.get(j + 1) == Some(&'"') => j += 2,
+            '"' => return j + 1,
+            '$' if chars.get(j + 1) == Some(&'(') => {
+                let (mut depth, mut k) = (1usize, j + 2);
+                while k < chars.len() && depth > 0 {
+                    match chars[k] {
+                        '`' => k += 2,
+                        '\'' => k = ps_single_end(chars, k),
+                        '"' => k = ps_double_end(chars, k),
+                        '<' if chars.get(k + 1) == Some(&'#') => {
+                            k += 2;
+                            while k < chars.len()
+                                && !(chars[k] == '#' && chars.get(k + 1) == Some(&'>'))
+                            {
+                                k += 1;
+                            }
+                            k = (k + 2).min(chars.len());
+                        }
+                        '(' => {
+                            depth += 1;
+                            k += 1;
+                        }
+                        ')' => {
+                            depth -= 1;
+                            k += 1;
+                        }
+                        _ => k += 1,
+                    }
+                }
+                j = k;
+            }
+            _ => j += 1,
+        }
+    }
+    chars.len()
+}
+
+/// Strip PowerShell comments from one line: `#` line comments
+/// and `<# ... #>` block comments (`in_block` carries across
+/// lines; blocks do not nest), keeping `#`/`<#` inside strings.
+/// A here-string opener (`@"`/`@'` as the last thing on the
+/// line) sets `here` to its quote; the caller keeps body lines
+/// verbatim until the closing `"@`/`'@` at column 0. A removed
+/// block leaves a space so tokens are not glued together.
+fn strip_powershell_comments(line: &str, in_block: &mut bool, here: &mut Option<char>) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = String::new();
+    let mut skip_ws = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if skip_ws && c.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        skip_ws = false;
+        if *in_block {
+            if c == '#' && chars.get(i + 1) == Some(&'>') {
+                *in_block = false;
+                i += 2;
+                if out.trim().is_empty() {
+                    out.clear();
+                    skip_ws = true;
+                } else {
+                    out.push(' ');
+                }
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if c == '`' {
+            // Backtick escapes the next char in code too.
+            out.push(c);
+            if let Some(n) = chars.get(i + 1) {
+                out.push(*n);
+            }
+            i += 2;
+            continue;
+        }
+        if c == '@'
+            && matches!(chars.get(i + 1), Some('"') | Some('\''))
+            && chars[i + 2..].iter().all(|c| c.is_whitespace())
+        {
+            *here = chars.get(i + 1).copied();
+            out.push(c);
+            out.push(chars[i + 1]);
+            break;
+        }
+        if c == '\'' {
+            let end = ps_single_end(&chars, i);
+            out.extend(&chars[i..end]);
+            i = end;
+            continue;
+        }
+        if c == '"' {
+            let end = ps_double_end(&chars, i);
+            out.extend(&chars[i..end]);
+            i = end;
+            continue;
+        }
+        if c == '<' && chars.get(i + 1) == Some(&'#') {
+            *in_block = true;
+            i += 2;
+            continue;
+        }
+        if c == '#'
+            && (i == 0
+                || chars[i - 1].is_whitespace()
+                || matches!(chars[i - 1], ';' | '{' | '}' | '(' | ')' | '|' | '&'))
+        {
+            break;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out.trim_end().to_string()
+}
+
 /// Strip a trailing `#` comment from a hash-language line, keeping
 /// `#` inside quotes and `#` glued to a word (URL fragments, shell
 /// `${var#pat}`). `triple` carries Python/Julia `"""`/`'''` state
@@ -2383,6 +2529,12 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     let mut in_ruby_block = false;
     let julia_lang = lang_lower == "julia";
     let mut julia_depth = 0usize;
+    // PowerShell: `<# ... #>` block comments and here-strings
+    // (`@"`/`@'` opener last on its line, body verbatim until
+    // the closing `"@`/`'@` at column 0).
+    let powershell_lang = lang_lower == "powershell";
+    let mut ps_block = false;
+    let mut ps_here: Option<char> = None;
     // Perl: POD blocks (`=head1` ... `=cut`) are documentation,
     // heredoc bodies are string content, and everything after a
     // `__END__`/`__DATA__` line is data, kept verbatim.
@@ -2540,6 +2692,35 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 let was_in_triple = in_triple_quote.is_some();
                 let stripped = strip_julia_comments(line, &mut julia_depth, &mut in_triple_quote);
                 if stripped.trim().is_empty() && !was_in_triple {
+                    continue;
+                }
+                out_lines.push(stripped);
+                continue;
+            }
+            if powershell_lang {
+                if let Some(q) = ps_here {
+                    // Here-string body is content verbatim until
+                    // the closing quote-@ at column 0; code after
+                    // it on that line is processed normally.
+                    let close: String = [q, '@'].iter().collect();
+                    if let Some(rest) = raw.strip_prefix(close.as_str()) {
+                        ps_here = None;
+                        let stripped = strip_powershell_comments(rest, &mut ps_block, &mut ps_here);
+                        out_lines.push(format!("{close}{stripped}"));
+                    } else {
+                        out_lines.push(raw.to_string());
+                    }
+                    continue;
+                }
+                if !ps_block && line.trim_start().starts_with("#!") {
+                    out_lines.push(line.to_string());
+                    continue;
+                }
+                if line.trim().is_empty() && !ps_block {
+                    continue;
+                }
+                let stripped = strip_powershell_comments(line, &mut ps_block, &mut ps_here);
+                if stripped.trim().is_empty() {
                     continue;
                 }
                 out_lines.push(stripped);
@@ -6000,6 +6181,19 @@ mod tests {
         assert_eq!(
             minify_code(pl, "perl"),
             "my $x = 1;\nmy $s = <<~\"EOF\";\nhello  # keep\n\n=head1 not pod\n  EOF\nmy $y = $x << 2;\nsay \"<<EOF\";\nprint <<'END';\nbody # keep\nEND\n__DATA__\ndata  # keep\n\nmore\n"
+        );
+    }
+
+    #[test]
+    fn minify_powershell_block_comments_and_here_strings() {
+        // PowerShell `<# ... #>` block comments leaked as code
+        // and here-string bodies were cut at `#` with blank
+        // lines dropped, corrupting the string. `<#`/`#` inside
+        // strings, `$(...)` holes, arrays and hashtables stay.
+        let ps = "<# block\n   still comment #>\n$x = 1 <# inline #> + 2 # tail\n$msg = @\"\nhello # not comment\n\n<# keep #>\n\"@; $w = 3 # tail\n$single = @'\nliteral $x # keep\n'@\n$y = \"<# not comment #>\" # tail\n$z = \"$( \"a # b\" ) keep\" # tail\n$arr = @(\"a # b\", 'c') # tail\nWrite-Host $x#glued\n";
+        assert_eq!(
+            minify_code(ps, "powershell"),
+            "$x = 1   + 2\n$msg = @\"\nhello # not comment\n\n<# keep #>\n\"@; $w = 3\n$single = @'\nliteral $x # keep\n'@\n$y = \"<# not comment #>\"\n$z = \"$( \"a # b\" ) keep\"\n$arr = @(\"a # b\", 'c')\nWrite-Host $x#glued\n"
         );
     }
 
