@@ -1439,3 +1439,18 @@ fn code_matlab_percent_comments() {
         "x = 1;\ns = 'keep % this';\ny = a'\nw = 2;\n"
     );
 }
+
+#[test]
+fn code_tex_percent_comments_inferred_from_extension() {
+    // .tex infers LaTeX: % comments dropped, \% kept, blank
+    // line (paragraph break) preserved.
+    let path = std::env::temp_dir().join("clsaver-tex-test.tex");
+    std::fs::write(&path, "% comment\nHello 50\\% off % tail\n\nNew para.\n").unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "Hello 50\\% off\n\nNew para.\n"
+    );
+}

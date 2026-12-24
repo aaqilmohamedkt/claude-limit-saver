@@ -3822,6 +3822,104 @@ fn strip_matlab_comments(line: &str, block: &mut usize) -> String {
     out.iter().collect::<String>().trim_end().to_string()
 }
 
+/// Strip a TeX/LaTeX `%` comment from a line. `\%` is a literal
+/// percent (a backslash escapes the next character, so `\\%` is a
+/// line break followed by a comment), and `%` inside `\verb|...|`,
+/// `\lstinline|...|` and `\url{...}`/`\path{...}` is content.
+fn strip_tex_line(line: &str) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<char> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '%' => break,
+            '\\' => {
+                let start = i;
+                i += 1;
+                let word_start = i;
+                while i < chars.len() && chars[i].is_ascii_alphabetic() {
+                    i += 1;
+                }
+                let word: String = chars[word_start..i].iter().collect();
+                if word == "verb" || word == "lstinline" {
+                    if chars.get(i) == Some(&'*') {
+                        i += 1;
+                    }
+                    if word == "lstinline" && chars.get(i) == Some(&'[') {
+                        while i < chars.len() && chars[i] != ']' {
+                            i += 1;
+                        }
+                        i = (i + 1).min(chars.len());
+                    }
+                    match chars.get(i) {
+                        Some(&'{') if word == "lstinline" => {
+                            let mut depth = 0usize;
+                            while i < chars.len() {
+                                match chars[i] {
+                                    '{' => depth += 1,
+                                    '}' => {
+                                        depth -= 1;
+                                        i += 1;
+                                        if depth == 0 {
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                    _ => {}
+                                }
+                                i += 1;
+                            }
+                        }
+                        Some(&delim) => {
+                            i += 1;
+                            while i < chars.len() && chars[i] != delim {
+                                i += 1;
+                            }
+                            i = (i + 1).min(chars.len());
+                        }
+                        None => {}
+                    }
+                    out.extend(&chars[start..i]);
+                } else if (word == "url" || word == "path") && chars.get(i) == Some(&'{') {
+                    let mut depth = 0usize;
+                    while i < chars.len() {
+                        match chars[i] {
+                            '\\' => i += 1,
+                            '{' => depth += 1,
+                            '}' => {
+                                depth -= 1;
+                                i += 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                                continue;
+                            }
+                            _ => {}
+                        }
+                        i += 1;
+                    }
+                    out.extend(&chars[start..i]);
+                } else {
+                    // Escape pair (or a command name): copy as-is.
+                    // For a bare escape like `\%` this keeps the
+                    // percent; `\\` is consumed whole so a `%`
+                    // after it still starts a comment.
+                    out.extend(&chars[start..i]);
+                    if word.is_empty() && i < chars.len() {
+                        out.push(chars[i]);
+                        i += 1;
+                    }
+                }
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out.iter().collect::<String>().trim_end().to_string()
+}
+
 /// Code-aware minification preserving semantics: strips comments
 /// (string-aware for //, /* */, trailing #, markup `<!-- -->` and OCaml `(* *)`;
 /// JS regex literals, Rust raw strings, PHP heredocs, CSS
@@ -4030,6 +4128,14 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     // Objective-C); use `--lang matlab`.
     let matlab_lang = lang_lower == "matlab";
     let mut matlab_block = 0usize;
+    // TeX/LaTeX: `%` comments (`\%` is literal), verbatim-like
+    // environments keep their bodies raw, `comment` environments
+    // are dropped, and a blank line is a paragraph break, so one
+    // blank line is kept (runs collapse to one).
+    let tex_lang = matches!(lang_lower.as_str(), "tex" | "latex" | "plaintex");
+    let mut tex_verbatim: Option<String> = None;
+    let mut tex_comment_env = false;
+    let mut tex_pending_blank = false;
     let mut ps_block = false;
     let mut ps_here: Option<char> = None;
     // Perl: POD blocks (`=head1` ... `=cut`) are documentation,
@@ -4266,6 +4372,75 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             let stripped = strip_matlab_comments(line, &mut matlab_block);
             if stripped.trim().is_empty() {
                 continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if tex_lang {
+            if let Some(env) = tex_verbatim.clone() {
+                let end_marker = format!("\\end{{{env}}}");
+                if let Some(pos) = raw.find(&end_marker) {
+                    let cut = pos + end_marker.len();
+                    let suffix = strip_tex_line(&raw[cut..]);
+                    out_lines.push(format!("{}{}", &raw[..cut], suffix));
+                    tex_verbatim = None;
+                } else {
+                    out_lines.push(raw.to_string());
+                }
+                continue;
+            }
+            if tex_comment_env {
+                if let Some(pos) = line.find("\\end{comment}") {
+                    tex_comment_env = false;
+                    let suffix = strip_tex_line(&line[pos + "\\end{comment}".len()..]);
+                    if !suffix.trim().is_empty() {
+                        if tex_pending_blank && !out_lines.is_empty() {
+                            out_lines.push(String::new());
+                        }
+                        tex_pending_blank = false;
+                        out_lines.push(suffix.trim_start().to_string());
+                    }
+                }
+                continue;
+            }
+            if line.trim().is_empty() {
+                tex_pending_blank = true;
+                continue;
+            }
+            let stripped = strip_tex_line(line);
+            if stripped.trim().is_empty() {
+                // Comment-only line: no paragraph break.
+                continue;
+            }
+            if let Some(pos) = stripped.find("\\begin{comment}") {
+                let prefix = stripped[..pos].trim_end();
+                if !prefix.is_empty() {
+                    if tex_pending_blank && !out_lines.is_empty() {
+                        out_lines.push(String::new());
+                    }
+                    out_lines.push(prefix.to_string());
+                }
+                tex_pending_blank = false;
+                tex_comment_env = true;
+                continue;
+            }
+            if tex_pending_blank && !out_lines.is_empty() {
+                out_lines.push(String::new());
+            }
+            tex_pending_blank = false;
+            for env in [
+                "verbatim",
+                "Verbatim",
+                "BVerbatim",
+                "LVerbatim",
+                "lstlisting",
+                "minted",
+                "alltt",
+            ] {
+                if stripped.contains(&format!("\\begin{{{env}}}")) {
+                    tex_verbatim = Some(env.to_string());
+                    break;
+                }
             }
             out_lines.push(stripped);
             continue;
@@ -8004,6 +8179,20 @@ mod tests {
         assert_eq!(
             minify_code(m, "matlab"),
             "x = 1;\ns = 'keep % this';\nt = \"keep % too\";\nu = 'it''s % here';\ny = a'\nz = b.';\nw = 2;\n"
+        );
+    }
+
+    #[test]
+    fn minify_tex_percent_comments_keep_escapes_and_paragraphs() {
+        // TeX `%` comments were kept (unknown language) and blank
+        // lines (paragraph breaks) were dropped. `\\%` is literal,
+        // `\\\\%` is a line break plus comment, `%` inside
+        // `\\verb`/`\\url` and verbatim bodies is content, and
+        // `comment` environments are dropped whole.
+        let tex = "% comment\nHello 50\\% off % tail\n\\\\% tail\nText \\verb|a%b| and \\url{http://x/50%20} end % tail\n\n\nNew para.\n\\begin{verbatim}\nkeep % this\n\n  spaces\n\\end{verbatim} % tail\n\\begin{comment}\ngone % here\n\\end{comment}\nAfter.\n";
+        assert_eq!(
+            minify_code(tex, "latex"),
+            "Hello 50\\% off\n\\\\\nText \\verb|a%b| and \\url{http://x/50%20} end\n\nNew para.\n\\begin{verbatim}\nkeep % this\n\n  spaces\n\\end{verbatim}\nAfter.\n"
         );
     }
 
