@@ -1219,6 +1219,307 @@ fn strip_nim_comments(line: &str, block: &mut (usize, bool), triple: &mut bool) 
     out.iter().collect::<String>().trim_end().to_string()
 }
 
+/// Cross-line state for D: nested `/+ ... +/` depth, a plain
+/// `/* ... */` block, `q{ ... }` token-string brace depth, an
+/// unterminated backtick (WYSIWYG) string, and a `q"EOS` heredoc
+/// delimiter awaiting its closing line.
+#[derive(Default)]
+struct DState {
+    plus: usize,
+    star: bool,
+    token: usize,
+    backtick: bool,
+    heredoc: Option<String>,
+}
+
+impl DState {
+    fn verbatim(&self) -> bool {
+        self.token > 0 || self.backtick || self.heredoc.is_some()
+    }
+}
+
+/// End index (exclusive) of a D quoted run starting at `i`
+/// (`chars[i] == quote`); backslash escapes only when `escapes`.
+fn d_quoted_end(chars: &[char], i: usize, quote: char, escapes: bool) -> usize {
+    let mut j = i + 1;
+    while j < chars.len() {
+        match chars[j] {
+            '\\' if escapes => j += 2,
+            c if c == quote => return j + 1,
+            _ => j += 1,
+        }
+    }
+    chars.len()
+}
+
+/// Strip D comments from a line: `//`, `/* ... */` (does not
+/// nest) and nested `/+ ... +/`. Comment markers inside strings
+/// (`"..."`, WYSIWYG `` `...` `` and `r"..."`, hex `x"..."`,
+/// delimited `q"..."`), char literals and `q{ ... }` token
+/// strings are content; token-string and backtick bodies may
+/// span lines verbatim, as may a `q"EOS` heredoc. Anything
+/// unterminated keeps the rest.
+fn strip_d_comments(line: &str, st: &mut DState) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<char> = Vec::new();
+    let mut i = 0;
+    if let Some(delim) = st.heredoc.clone() {
+        let trimmed: String = chars.iter().collect();
+        if let Some(rest) = trimmed.strip_prefix(&format!("{delim}\"")) {
+            st.heredoc = None;
+            out.extend(delim.chars());
+            out.push('"');
+            let rest_chars: Vec<char> = rest.chars().collect();
+            // Re-scan the remainder as code by recursing on it.
+            let tail = strip_d_comments(rest, st);
+            let _ = rest_chars;
+            out.extend(tail.chars());
+            return out.iter().collect::<String>().trim_end().to_string();
+        }
+        return line.to_string();
+    }
+    while i < chars.len() {
+        if st.plus > 0 {
+            if chars[i] == '/' && chars.get(i + 1) == Some(&'+') {
+                st.plus += 1;
+                i += 2;
+            } else if chars[i] == '+' && chars.get(i + 1) == Some(&'/') {
+                st.plus -= 1;
+                i += 2;
+                if st.plus == 0 {
+                    d_no_glue(&chars, i, &mut out);
+                }
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if st.star {
+            if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                st.star = false;
+                i += 2;
+                d_no_glue(&chars, i, &mut out);
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if st.backtick {
+            // WYSIWYG body verbatim until the closing backtick.
+            match chars[i..].iter().position(|&c| c == '`') {
+                Some(pos) => {
+                    out.extend(&chars[i..=i + pos]);
+                    i += pos + 1;
+                    st.backtick = false;
+                }
+                None => {
+                    out.extend(&chars[i..]);
+                    i = chars.len();
+                }
+            }
+            continue;
+        }
+        if st.token > 0 {
+            // Token-string content verbatim; braces nest, but
+            // braces inside nested strings/chars/comments do not
+            // count. Comments are content here, kept whole.
+            let c = chars[i];
+            match c {
+                '"' | '`' => {
+                    let end = d_quoted_end(&chars, i, c, c == '"');
+                    out.extend(&chars[i..end]);
+                    i = end;
+                }
+                '\'' => {
+                    let end = d_quoted_end(&chars, i, '\'', true);
+                    out.extend(&chars[i..end]);
+                    i = end;
+                }
+                '/' if chars.get(i + 1) == Some(&'/') => {
+                    out.extend(&chars[i..]);
+                    i = chars.len();
+                }
+                '/' if chars.get(i + 1) == Some(&'*') => {
+                    let mut j = i + 2;
+                    while j + 1 < chars.len() && !(chars[j] == '*' && chars[j + 1] == '/') {
+                        j += 1;
+                    }
+                    let end = (j + 2).min(chars.len());
+                    out.extend(&chars[i..end]);
+                    i = end;
+                }
+                '/' if chars.get(i + 1) == Some(&'+') => {
+                    let mut depth = 1usize;
+                    let mut j = i + 2;
+                    while j < chars.len() && depth > 0 {
+                        if chars[j] == '/' && chars.get(j + 1) == Some(&'+') {
+                            depth += 1;
+                            j += 2;
+                        } else if chars[j] == '+' && chars.get(j + 1) == Some(&'/') {
+                            depth -= 1;
+                            j += 2;
+                        } else {
+                            j += 1;
+                        }
+                    }
+                    out.extend(&chars[i..j]);
+                    i = j;
+                }
+                '{' => {
+                    st.token += 1;
+                    out.push(c);
+                    i += 1;
+                }
+                '}' => {
+                    st.token -= 1;
+                    out.push(c);
+                    i += 1;
+                }
+                _ => {
+                    out.push(c);
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        let c = chars[i];
+        if c == '/' {
+            match chars.get(i + 1) {
+                Some('/') => break,
+                Some('*') => {
+                    st.star = true;
+                    i += 2;
+                    continue;
+                }
+                Some('+') => {
+                    st.plus = 1;
+                    i += 2;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if c == '"' {
+            let end = d_quoted_end(&chars, i, '"', true);
+            out.extend(&chars[i..end]);
+            i = end;
+            continue;
+        }
+        if c == '`' {
+            let end = d_quoted_end(&chars, i, '`', false);
+            out.extend(&chars[i..end]);
+            if end == chars.len() && !(end > i + 1 && chars[end - 1] == '`') {
+                st.backtick = true;
+            }
+            i = end;
+            continue;
+        }
+        if c == '\'' {
+            let end = d_quoted_end(&chars, i, '\'', true);
+            out.extend(&chars[i..end]);
+            i = end;
+            continue;
+        }
+        if c.is_ascii_alphabetic() || c == '_' {
+            let start = i;
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            let ident: String = chars[start..i].iter().collect();
+            out.extend(&chars[start..i]);
+            if ident == "q" && chars.get(i) == Some(&'{') {
+                st.token = 1;
+                out.push('{');
+                i += 1;
+                continue;
+            }
+            if (ident == "r" || ident == "x") && chars.get(i) == Some(&'"') {
+                // WYSIWYG / hex string: no escapes.
+                let end = d_quoted_end(&chars, i, '"', false);
+                out.extend(&chars[i..end]);
+                i = end;
+                continue;
+            }
+            if ident == "q" && chars.get(i) == Some(&'"') {
+                // Delimited string q"(...)" / q"[..]" / q"<..>" /
+                // q"{..}" (brackets nest), or heredoc q"EOS with
+                // the delimiter alone after the quote.
+                match chars.get(i + 1) {
+                    Some(&open @ ('(' | '[' | '<' | '{')) => {
+                        let close = match open {
+                            '(' => ')',
+                            '[' => ']',
+                            '<' => '>',
+                            _ => '}',
+                        };
+                        let mut depth = 0usize;
+                        let mut j = i + 1;
+                        while j < chars.len() {
+                            if chars[j] == open {
+                                depth += 1;
+                            } else if chars[j] == close {
+                                depth -= 1;
+                                if depth == 0 {
+                                    j += 1;
+                                    break;
+                                }
+                            }
+                            j += 1;
+                        }
+                        // Closing quote after the bracket.
+                        if chars.get(j) == Some(&'"') {
+                            j += 1;
+                        }
+                        out.extend(&chars[i..j.min(chars.len())]);
+                        i = j;
+                        continue;
+                    }
+                    Some(&d) if d.is_ascii_alphabetic() || d == '_' => {
+                        let mut j = i + 1;
+                        while j < chars.len()
+                            && (chars[j].is_ascii_alphanumeric() || chars[j] == '_')
+                        {
+                            j += 1;
+                        }
+                        if j == chars.len() {
+                            st.heredoc = Some(chars[i + 1..j].iter().collect());
+                            out.extend(&chars[i..j]);
+                            i = j;
+                            continue;
+                        }
+                        // Same-line delimited form is not valid D;
+                        // fall through and keep the quote as a
+                        // plain string start.
+                        let end = d_quoted_end(&chars, i, '"', false);
+                        out.extend(&chars[i..end]);
+                        i = end;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out.iter().collect::<String>().trim_end().to_string()
+}
+
+/// Leave a space where a removed D block comment sat between two
+/// identifier characters, so tokens are not glued together.
+fn d_no_glue(chars: &[char], i: usize, out: &mut Vec<char>) {
+    let prev_ok = out
+        .last()
+        .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_');
+    let next_ok = chars
+        .get(i)
+        .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_');
+    if prev_ok && next_ok {
+        out.push(' ');
+    }
+}
+
 /// Strip a trailing `#` comment from a hash-language line, keeping
 /// `#` inside quotes and `#` glued to a word (URL fragments, shell
 /// `${var#pat}`). `triple` carries Python/Julia `"""`/`'''` state
@@ -3025,6 +3326,11 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     let nim_lang = lang_lower == "nim";
     let mut nim_block: (usize, bool) = (0, false);
     let mut nim_triple = false;
+    // D: `//`, `/* ... */` and nested `/+ ... +/` comments;
+    // token strings, backtick strings and `q"EOS` heredocs keep
+    // their bodies verbatim.
+    let d_lang = lang_lower == "d";
+    let mut d_state = DState::default();
     let mut ps_block = false;
     let mut ps_here: Option<char> = None;
     // Perl: POD blocks (`=head1` ... `=cut`) are documentation,
@@ -3164,6 +3470,21 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             }
             let stripped = strip_nim_comments(line, &mut nim_block, &mut nim_triple);
             if stripped.trim().is_empty() {
+                continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if d_lang {
+            if d_state.verbatim() && line.trim().is_empty() {
+                out_lines.push(raw.to_string());
+                continue;
+            }
+            if line.trim().is_empty() && d_state.plus == 0 && !d_state.star {
+                continue;
+            }
+            let stripped = strip_d_comments(line, &mut d_state);
+            if stripped.trim().is_empty() && !d_state.verbatim() {
                 continue;
             }
             out_lines.push(stripped);
@@ -6806,6 +7127,21 @@ mod tests {
         assert_eq!(
             minify_code(nim, "nim"),
             "echo \"keep # this\"\necho r\"raw # \"\"q\"\"\"\nlet c = '#'\nlet `a#b` = 1\nlet s = \"\"\"\n  body # keep\n\n  more\"\"\" & \"x\"\necho fmt\"hi {name} # !\"\necho 2\n"
+        );
+    }
+
+    #[test]
+    fn minify_d_nested_plus_comments_and_token_strings() {
+        // D `/+ ... +/` comments nest and were kept whole, so
+        // commented D saved nothing. Markers inside strings
+        // (plain, WYSIWYG, hex, delimited), char literals and
+        // `q{ ... }` token strings are content; token/backtick/
+        // heredoc bodies stay verbatim across lines, and code
+        // after a closing block is processed normally.
+        let d = "/+ outer\n/+ inner +/\nstill comment +/\nvoid main() { writeln(\"keep // this\"); } // tail\nstring a = `raw /* keep */`; /* gone */ int x = 1;\nstring b = r\"keep /+ this\"; // tail\nchar c = '/';\nstring t = q{ writeln(\"}\"); // keep\n\n  int y; }; // tail\nstring h = q\"EOS\nbody // keep\n\nEOS\"; // tail\nint z = a/+c+/b;\n";
+        assert_eq!(
+            minify_code(d, "d"),
+            "void main() { writeln(\"keep // this\"); }\nstring a = `raw /* keep */`;  int x = 1;\nstring b = r\"keep /+ this\";\nchar c = '/';\nstring t = q{ writeln(\"}\"); // keep\n\n  int y; };\nstring h = q\"EOS\nbody // keep\n\nEOS\";\nint z = a b;\n"
         );
     }
 

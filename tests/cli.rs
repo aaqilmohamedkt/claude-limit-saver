@@ -1314,3 +1314,21 @@ fn code_nim_hash_and_block_comments() {
         "echo \"keep # this\"\nlet s = \"\"\"\n  body # keep\n\n  \"\"\"\necho 1\n"
     );
 }
+#[test]
+fn code_d_nested_plus_comments() {
+    // .d infers d: nested /+ +/ comments are dropped whole,
+    // token-string bodies stay verbatim.
+    let path = std::env::temp_dir().join("clsaver-d-test.d");
+    std::fs::write(
+        &path,
+        "/+ outer\n/+ inner +/\nstill +/\nvoid main() { writeln(\"keep // this\"); } // tail\nstring t = q{ int y; // keep\n\n};\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "void main() { writeln(\"keep // this\"); }\nstring t = q{ int y; // keep\n\n};\n"
+    );
+}
