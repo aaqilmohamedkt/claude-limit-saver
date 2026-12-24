@@ -4998,6 +4998,74 @@ fn strip_matlab_comments(line: &str, block: &mut usize) -> String {
     out.iter().collect::<String>().trim_end().to_string()
 }
 
+/// Strip GNU Octave `%`/`#` comments from a line. Like MATLAB,
+/// markers inside `'...'` char vectors (doubled quote escape)
+/// are content and a `'` after a value is transpose; unlike
+/// MATLAB, `"..."` strings use backslash escapes, so
+/// `"keep \" # this"` stays whole. Block comments `%{ ... %}`
+/// and `#{ ... #}` alone on their lines nest (same marker);
+/// `block` tracks the marker and depth across lines.
+fn strip_octave_comments(line: &str, block: &mut Option<(char, usize)>) -> String {
+    let trimmed = line.trim();
+    if let Some((marker, depth)) = block {
+        if trimmed == format!("{marker}{{") {
+            *depth += 1;
+        } else if trimmed == format!("{marker}}}") {
+            *depth -= 1;
+            if *depth == 0 {
+                *block = None;
+            }
+        }
+        return String::new();
+    }
+    if trimmed == "%{" || trimmed == "#{" {
+        *block = Some((trimmed.chars().next().unwrap(), 1));
+        return String::new();
+    }
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<char> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '%' | '#' => break,
+            q @ ('\'' | '"') => {
+                let transpose = q == '\''
+                    && out
+                        .iter()
+                        .rev()
+                        .find(|c| !c.is_whitespace())
+                        .is_some_and(|c| {
+                            c.is_alphanumeric() || matches!(c, '_' | ')' | ']' | '}' | '.')
+                        });
+                out.push(q);
+                i += 1;
+                if !transpose {
+                    while i < chars.len() {
+                        out.push(chars[i]);
+                        i += 1;
+                        if q == '"' && chars[i - 1] == '\\' && i < chars.len() {
+                            out.push(chars[i]);
+                            i += 1;
+                        } else if chars[i - 1] == q {
+                            if q == '\'' && chars.get(i) == Some(&q) {
+                                out.push(q);
+                                i += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out.iter().collect::<String>().trim_end().to_string()
+}
+
 /// Strip a TeX/LaTeX `%` comment from a line. `\%` is a literal
 /// percent (a backslash escapes the next character, so `\\%` is a
 /// line break followed by a comment), and `%` inside `\verb|...|`,
@@ -5304,6 +5372,12 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     // Objective-C); use `--lang matlab`.
     let matlab_lang = lang_lower == "matlab";
     let mut matlab_block = 0usize;
+    // GNU Octave: `%`/`#` comments and `%{ %}` / `#{ #}` block
+    // comments; double-quoted strings use backslash escapes.
+    // `.m` is not inferred (also MATLAB/Objective-C); use
+    // `--lang octave`.
+    let octave_lang = matches!(lang_lower.as_str(), "octave" | "gnu-octave");
+    let mut octave_block: Option<(char, usize)> = None;
     // TeX/LaTeX: `%` comments (`\%` is literal), verbatim-like
     // environments keep their bodies raw, `comment` environments
     // are dropped, and a blank line is a paragraph break, so one
@@ -5724,6 +5798,17 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 continue;
             }
             let stripped = strip_matlab_comments(line, &mut matlab_block);
+            if stripped.trim().is_empty() {
+                continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if octave_lang {
+            if line.trim().is_empty() && octave_block.is_none() {
+                continue;
+            }
+            let stripped = strip_octave_comments(line, &mut octave_block);
             if stripped.trim().is_empty() {
                 continue;
             }
@@ -9533,6 +9618,19 @@ mod tests {
         assert_eq!(
             minify_code(m, "matlab"),
             "x = 1;\ns = 'keep % this';\nt = \"keep % too\";\nu = 'it''s % here';\ny = a'\nz = b.';\nw = 2;\n"
+        );
+    }
+
+    #[test]
+    fn minify_octave_hash_and_percent_comments_keep_strings() {
+        // Octave was an unknown language, so `%`/`#` comments
+        // were kept. Markers in strings are content, a `'` after
+        // a value is transpose, double-quoted strings use
+        // backslash escapes, and `%{ %}` / `#{ #}` blocks nest.
+        let m = "# comment\nx = 1; # tail\ny = 2; % tail\ns = 'keep # % this'; # tail\nt = \"keep \\\" # % this\"; % tail\nu = 'it''s # here';\nv = a' # tail\nw = b.'; % tail\n#{\nblock # gone\n#{\nnested\n#}\nstill gone\n#}\n%{\nalso gone\n%}\nz = 3;\n";
+        assert_eq!(
+            minify_code(m, "octave"),
+            "x = 1;\ny = 2;\ns = 'keep # % this';\nt = \"keep \\\" # % this\";\nu = 'it''s # here';\nv = a'\nw = b.';\nz = 3;\n"
         );
     }
 

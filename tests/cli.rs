@@ -1441,6 +1441,21 @@ fn code_matlab_percent_comments() {
 }
 
 #[test]
+fn code_octave_hash_and_percent_comments() {
+    // --lang octave: % and # comments are dropped string-aware
+    // (.m is not inferred, it is also MATLAB/Objective-C).
+    let out = run(
+        &["code", "--lang", "octave"],
+        b"# comment\nx = 1; # tail\ny = 2; % tail\ns = \"keep # % this\"; # tail\n#{\nblock\n#}\nz = 3;\n",
+    );
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "x = 1;\ny = 2;\ns = \"keep # % this\";\nz = 3;\n"
+    );
+}
+
+#[test]
 fn code_vhdl_comments_inferred_from_extension() {
     // .vhd infers VHDL: -- and /* */ comments dropped, markers
     // in strings kept.
