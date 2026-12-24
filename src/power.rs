@@ -4160,6 +4160,84 @@ fn strip_abap_comments(line: &str, in_template: &mut Option<usize>) -> String {
     line.to_string()
 }
 
+/// Strip Smalltalk `"..."` comments from one line. Comments may
+/// span lines (`in_comment` carries that state, body dropped)
+/// and have no escape: the next `"` ends one. Markers inside
+/// `'...'` strings (which may also span lines; `in_string`
+/// carries that state, body verbatim, `''` is an escaped
+/// quote), `#'...'` quoted symbols and `$x` character literals
+/// (`$"`, `$'`) are content. Removing a comment must not glue
+/// tokens together.
+fn strip_smalltalk_comments(line: &str, in_comment: &mut bool, in_string: &mut bool) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<char> = Vec::new();
+    let mut i = 0;
+    let mut pending_space = false;
+    while i < chars.len() {
+        if *in_comment {
+            if chars[i] == '"' {
+                *in_comment = false;
+                pending_space = true;
+            }
+            i += 1;
+            continue;
+        }
+        if *in_string {
+            out.push(chars[i]);
+            if chars[i] == '\'' {
+                if chars.get(i + 1) == Some(&'\'') {
+                    out.push('\'');
+                    i += 2;
+                    continue;
+                }
+                *in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        match chars[i] {
+            '"' => {
+                *in_comment = true;
+                i += 1;
+            }
+            '\'' => {
+                if pending_space && out.last().is_some_and(|c| !c.is_whitespace()) {
+                    out.push(' ');
+                }
+                pending_space = false;
+                *in_string = true;
+                out.push(chars[i]);
+                i += 1;
+            }
+            '$' => {
+                if pending_space && out.last().is_some_and(|c| !c.is_whitespace()) {
+                    out.push(' ');
+                }
+                pending_space = false;
+                out.push('$');
+                if i + 1 < chars.len() {
+                    out.push(chars[i + 1]);
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            c => {
+                if pending_space
+                    && !c.is_whitespace()
+                    && out.last().is_some_and(|p| !p.is_whitespace())
+                {
+                    out.push(' ');
+                }
+                pending_space = false;
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out.iter().collect::<String>().trim_end().to_string()
+}
+
 /// Strip `;` line comments and nested `#| ... |#` block comments
 /// from a Lisp-family line (Common Lisp / Emacs Lisp / Scheme /
 /// Racket / Clojure), keeping `;` inside strings (which may span
@@ -4852,6 +4930,11 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     // literals and |...| string templates are content.
     let abap_lang = lang_lower == "abap";
     let mut abap_template: Option<usize> = None;
+    // Smalltalk: `"..."` comments (may span lines); markers in
+    // strings, quoted symbols and $x char literals are content.
+    let smalltalk_lang = lang_lower == "smalltalk";
+    let mut smalltalk_comment = false;
+    let mut smalltalk_string = false;
     let mut ps_block = false;
     let mut ps_here: Option<char> = None;
     // Perl: POD blocks (`=head1` ... `=cut`) are documentation,
@@ -5067,6 +5150,19 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             let was_template = abap_template.is_some();
             let stripped = strip_abap_comments(line, &mut abap_template);
             if stripped.trim().is_empty() && !was_template {
+                continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if smalltalk_lang {
+            if line.trim().is_empty() && !smalltalk_string {
+                continue;
+            }
+            let was_string = smalltalk_string;
+            let stripped =
+                strip_smalltalk_comments(line, &mut smalltalk_comment, &mut smalltalk_string);
+            if stripped.trim().is_empty() && !was_string {
                 continue;
             }
             out_lines.push(stripped);
@@ -9028,6 +9124,19 @@ mod tests {
         assert_eq!(
             minify_code(abap, "abap"),
             "REPORT zdemo.\nDATA(lv_msg) = 'keep \" this'.\nDATA(lv_str) = `keep \" that`.\nDATA(lv_tpl) = |val \" { 'x \" y' } end|.\nDATA(lv_total) = lv_a\n  * lv_b.\nDATA lv_x TYPE i. ##NEEDED\nDATA(lv_multi) = |first \" line\n\n  second { lv_x } line|.\nWRITE lv_msg.\n"
+        );
+    }
+
+    #[test]
+    fn minify_smalltalk_quote_comments_keep_strings() {
+        // Smalltalk was an unknown language, so `"..."` comments
+        // were kept whole. Markers in strings (multi-line bodies
+        // verbatim), quoted symbols and $x char literals are
+        // content; removing a comment must not glue tokens.
+        let st = "\"header\ncomment\"\n| x |\nx := 'keep \" this'. \"tail\"\ny := 'it''s \" ok'.\nz := #'sym \" bol'. \"tail\"\nTranscript show: $\" ; show: $' ; cr. \"tail\"\na\"mid\"b.\nmsg := 'first \" line\n\nsecond line'. \"tail\"\n";
+        assert_eq!(
+            minify_code(st, "smalltalk"),
+            "| x |\nx := 'keep \" this'.\ny := 'it''s \" ok'.\nz := #'sym \" bol'.\nTranscript show: $\" ; show: $' ; cr.\na b.\nmsg := 'first \" line\n\nsecond line'.\n"
         );
     }
 

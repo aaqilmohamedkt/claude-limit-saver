@@ -472,6 +472,7 @@ fn lang_of(args: &[String], text: &str) -> String {
             "vim" => Some("vim"),
             "cbl" | "cob" | "cpy" | "cobol" => Some("cobol"),
             "abap" => Some("abap"),
+            "st" | "gst" => Some("smalltalk"),
             "jl" => Some("julia"),
             "ps1" | "psm1" => Some("powershell"),
             "mk" => Some("make"),

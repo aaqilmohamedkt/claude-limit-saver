@@ -1517,6 +1517,25 @@ fn code_abap_comments_inferred_from_extension() {
 }
 
 #[test]
+fn code_smalltalk_comments_inferred_from_extension() {
+    // .st infers Smalltalk: `"..."` comments dropped, markers
+    // in strings and $x char literals kept.
+    let path = std::env::temp_dir().join("clsaver-smalltalk-test.st");
+    std::fs::write(
+        &path,
+        "\"header\"\nx := 'keep \" this'. \"tail\"\nTranscript show: $\". \"tail\"\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "x := 'keep \" this'.\nTranscript show: $\".\n"
+    );
+}
+
+#[test]
 fn code_tex_percent_comments_inferred_from_extension() {
     // .tex infers LaTeX: % comments dropped, \% kept, blank
     // line (paragraph break) preserved.
