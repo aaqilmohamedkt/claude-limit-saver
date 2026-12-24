@@ -4573,6 +4573,156 @@ fn is_basic_rem(chars: &[char], i: usize) -> bool {
         && (i + 3 == chars.len() || matches!(chars[i + 3], ' ' | '\t' | ':'))
 }
 
+/// ALGOL comment state carried across lines: ALGOL 60
+/// `comment ... ;` and `end <text> ;`/`else` comments, or
+/// ALGOL 68 `co ... co`, `comment ... comment` and
+/// `# ... #` comments.
+#[derive(Clone, Copy, PartialEq)]
+enum AlgolComment {
+    Semi,
+    End,
+    Co,
+    Word,
+    Hash,
+}
+
+/// True when `word` (any case) starts at `i` as a whole
+/// word, so names like `commentx` do not count.
+fn is_algol_word(chars: &[char], i: usize, word: &str) -> bool {
+    let w: Vec<char> = word.chars().collect();
+    i + w.len() <= chars.len()
+        && (i == 0 || !(chars[i - 1].is_alphanumeric() || chars[i - 1] == '_'))
+        && w.iter()
+            .enumerate()
+            .all(|(k, c)| chars[i + k].eq_ignore_ascii_case(c))
+        && (i + w.len() == chars.len()
+            || !(chars[i + w.len()].is_alphanumeric() || chars[i + w.len()] == '_'))
+}
+
+/// Strip ALGOL comments. ALGOL 60: `comment ... ;` (may
+/// span lines) and the text after `end` up to `;`, `end`
+/// or `else`. ALGOL 68: `co ... co`, `comment ...
+/// comment` and `# ... #` (may span lines). Markers
+/// inside `"..."` strings (`""` is an escaped quote) and,
+/// in ALGOL 60, `` `...' `` strings are content. An
+/// unterminated string/comment keeps/drops the rest.
+fn strip_algol_comments(line: &str, algol68: bool, state: &mut Option<AlgolComment>) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<char> = Vec::new();
+    let mut i = 0;
+    // After a removed comment, drop a space that would
+    // double an existing one or lead the line.
+    let mut just_removed = false;
+    while i < chars.len() {
+        let c = chars[i];
+        if let Some(kind) = *state {
+            match kind {
+                AlgolComment::Semi => {
+                    i += 1;
+                    if c == ';' {
+                        *state = None;
+                        just_removed = true;
+                    }
+                }
+                AlgolComment::End => {
+                    if c == ';' {
+                        i += 1;
+                        *state = None;
+                        just_removed = true;
+                    } else if is_algol_word(&chars, i, "end") || is_algol_word(&chars, i, "else") {
+                        *state = None;
+                    } else {
+                        i += 1;
+                    }
+                }
+                AlgolComment::Co if is_algol_word(&chars, i, "co") => {
+                    i += 2;
+                    *state = None;
+                    just_removed = true;
+                }
+                AlgolComment::Word if is_algol_word(&chars, i, "comment") => {
+                    i += 7;
+                    *state = None;
+                    just_removed = true;
+                }
+                AlgolComment::Hash if c == '#' || c == '\u{00a2}' => {
+                    i += 1;
+                    *state = None;
+                    just_removed = true;
+                }
+                _ => i += 1,
+            }
+            continue;
+        }
+        if just_removed
+            && (c == ' ' || c == '\t')
+            && (out.is_empty() || matches!(out.last(), Some(' ' | '\t')))
+        {
+            i += 1;
+            continue;
+        }
+        if c != ' ' && c != '\t' {
+            just_removed = false;
+        }
+        if c == '"' || (c == '`' && !algol68) {
+            let close = if c == '"' { '"' } else { '\'' };
+            out.push(c);
+            i += 1;
+            while i < chars.len() {
+                out.push(chars[i]);
+                i += 1;
+                if chars[i - 1] == close {
+                    if close == '"' && i < chars.len() && chars[i] == '"' {
+                        out.push(chars[i]);
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        } else if algol68 && (c == '#' || c == '\u{00a2}') {
+            if matches!(out.last(), Some(d) if d.is_alphanumeric() || *d == '_') {
+                out.push(' ');
+            }
+            i += 1;
+            *state = Some(AlgolComment::Hash);
+        } else if algol68 && is_algol_word(&chars, i, "co") {
+            i += 2;
+            *state = Some(AlgolComment::Co);
+        } else if is_algol_word(&chars, i, "comment") {
+            i += 7;
+            *state = Some(if algol68 {
+                AlgolComment::Word
+            } else {
+                AlgolComment::Semi
+            });
+        } else if !algol68 && is_algol_word(&chars, i, "end") {
+            out.extend_from_slice(&chars[i..i + 3]);
+            i += 3;
+            let mut j = i;
+            while j < chars.len() && (chars[j] == ' ' || chars[j] == '\t') {
+                j += 1;
+            }
+            // Text after `end` is a comment until `;`, `end`
+            // or `else`; a bare `end` at line end may still
+            // be followed by that text on the next line.
+            if j == chars.len()
+                || (chars[j] != ';'
+                    && chars[j] != '.'
+                    && !is_algol_word(&chars, j, "end")
+                    && !is_algol_word(&chars, j, "else"))
+            {
+                out.push(' ');
+                *state = Some(AlgolComment::End);
+            }
+        } else {
+            out.push(c);
+            i += 1;
+        }
+    }
+    out.iter().collect::<String>().trim_end().to_string()
+}
+
 /// Strip an AWK `#` line comment. Markers inside `"..."`
 /// strings (backslash escapes) and `/.../` regex literals
 /// are content; a `/` after a value is division (`a / b`,
@@ -5929,6 +6079,15 @@ pub fn minify_code(code: &str, lang: &str) -> String {
         lang_lower.as_str(),
         "basic" | "vb" | "vbnet" | "vba" | "vbscript" | "qbasic" | "freebasic"
     );
+    // ALGOL: 60 `comment ... ;` / `end <text>` comments,
+    // 68 `co`/`comment`/`#` paired comments; markers in
+    // strings are content. Some(true) is ALGOL 68.
+    let algol_lang = match lang_lower.as_str() {
+        "algol" | "algol60" | "a60" => Some(false),
+        "algol68" | "a68" => Some(true),
+        _ => None,
+    };
+    let mut algol_comment: Option<AlgolComment> = None;
     let mut q_block = false;
     // SAS: `* ... ;` / `%* ... ;` statement and `/* ... */`
     // block comments; markers in strings and DATALINES data
@@ -6302,6 +6461,17 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 continue;
             }
             let stripped = strip_basic_comments(line);
+            if stripped.trim().is_empty() {
+                continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if let Some(algol68) = algol_lang {
+            if line.trim().is_empty() && algol_comment.is_none() {
+                continue;
+            }
+            let stripped = strip_algol_comments(line, algol68, &mut algol_comment);
             if stripped.trim().is_empty() {
                 continue;
             }
@@ -10474,6 +10644,26 @@ mod tests {
         assert_eq!(
             minify_code(bas, "basic"),
             "10\n20 PRINT \"keep REM ' this\"\n30 X = 1 :\n40 REMARK = rem + 1\n50 PRINT \"a \"\" ' b\"\n60 END\n"
+        );
+    }
+
+    #[test]
+    fn minify_algol_comments_keep_strings() {
+        // ALGOL was an unknown language, so comments were
+        // kept. ALGOL 60 `comment ... ;` (multi-line) and
+        // `end <text>;` strip, markers in `...' strings
+        // and names like commentx are content; ALGOL 68
+        // `co ... co`, `comment ... comment` and `# ... #`
+        // strip, markers in "..." strings are content.
+        let a60 = "begin comment header;\n integer x; comment set\n x;\n x := 1; print(`keep comment ; this'); comment tail;\n commentvar := commentx + 1\nend program;\n";
+        assert_eq!(
+            minify_code(a60, "algol"),
+            "begin\n integer x;\n x := 1; print(`keep comment ; this');\n commentvar := commentx + 1\nend\n"
+        );
+        let a68 = "co header co INT x := 1; # set x # print(\"keep co # comment this\"); comment tail comment\nco multi\nline co x +:= 1\n";
+        assert_eq!(
+            minify_code(a68, "algol68"),
+            "INT x := 1; print(\"keep co # comment this\");\nx +:= 1\n"
         );
     }
 

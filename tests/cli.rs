@@ -1788,3 +1788,23 @@ fn code_basic_comments_inferred_from_extension() {
         "10\n20 PRINT \"keep REM ' this\"\n30 END\n"
     );
 }
+
+#[test]
+fn code_algol_comments_inferred_from_extension() {
+    // .alg infers ALGOL 60: `comment ... ;` and the
+    // `end <text>;` comment dropped, markers in strings
+    // kept.
+    let path = std::env::temp_dir().join("clsaver-algol-test.alg");
+    std::fs::write(
+        &path,
+        "begin comment header;\n print(`keep comment ; this')\nend program;\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "begin\n print(`keep comment ; this')\nend\n"
+    );
+}
