@@ -1754,3 +1754,18 @@ fn code_snobol_comments_inferred_from_extension() {
         "        OUTPUT = \"keep ;* this\"\n        X = A * B\nEND\n"
     );
 }
+
+#[test]
+fn code_mumps_comments_inferred_from_extension() {
+    // .mumps infers MUMPS: `;` comments dropped, markers
+    // in strings kept. (.m is not inferred; ambiguous.)
+    let path = std::env::temp_dir().join("clsaver-mumps-test.mumps");
+    std::fs::write(&path, "; header\n SET X=\"keep ; this\" ; greet\n QUIT\n").unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        " SET X=\"keep ; this\"\n QUIT\n"
+    );
+}

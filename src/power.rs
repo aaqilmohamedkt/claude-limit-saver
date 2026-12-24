@@ -4451,6 +4451,42 @@ fn strip_snobol_comments(line: &str) -> String {
     out.iter().collect::<String>().trim_end().to_string()
 }
 
+/// Strip a MUMPS `;` line comment. Markers inside
+/// `"..."` strings (`""` is an escaped quote) are content.
+/// An unterminated string keeps the rest of the line.
+fn strip_mumps_comments(line: &str) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<char> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        match c {
+            ';' => break,
+            '"' => {
+                out.push(c);
+                i += 1;
+                while i < chars.len() {
+                    out.push(chars[i]);
+                    i += 1;
+                    if chars[i - 1] == '"' {
+                        if i < chars.len() && chars[i] == '"' {
+                            out.push(chars[i]);
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+            _ => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out.iter().collect::<String>().trim_end().to_string()
+}
+
 /// Strip an AWK `#` line comment. Markers inside `"..."`
 /// strings (backslash escapes) and `/.../` regex literals
 /// are content; a `/` after a value is division (`a / b`,
@@ -5796,6 +5832,10 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     // SNOBOL: column-1 `*` and `;*` comments; markers in
     // strings are content, `*` elsewhere is multiplication.
     let snobol_lang = matches!(lang_lower.as_str(), "snobol" | "snobol4" | "spitbol");
+    // MUMPS: `;` line comments; markers in "..." strings
+    // ("" escaped quote) are content. `.m` is not inferred
+    // (also MATLAB/Objective-C); use `--lang mumps`.
+    let mumps_lang = matches!(lang_lower.as_str(), "mumps" | "m");
     let mut q_block = false;
     // SAS: `* ... ;` / `%* ... ;` statement and `/* ... */`
     // block comments; markers in strings and DATALINES data
@@ -6147,6 +6187,17 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 continue;
             }
             let stripped = strip_snobol_comments(line);
+            if stripped.trim().is_empty() {
+                continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if mumps_lang {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let stripped = strip_mumps_comments(line);
             if stripped.trim().is_empty() {
                 continue;
             }
@@ -10294,6 +10345,18 @@ mod tests {
         assert_eq!(
             minify_code(sno, "snobol"),
             "        OUTPUT = \"keep ;* this\"\n        X = A * B ; Y = 2\n        S = 'it ;* ok'\nEND\n"
+        );
+    }
+
+    #[test]
+    fn minify_mumps_semicolon_comments_keep_strings() {
+        // MUMPS was an unknown language, so `;` comments
+        // were kept. Markers in strings ("" escaped quote)
+        // are content.
+        let m = "; header\n SET X=\"keep ; this\" ; greet\n SET Y=A+B ; note\n WRITE \"a \"\" ; b\",! ; tail\n QUIT\n";
+        assert_eq!(
+            minify_code(m, "mumps"),
+            " SET X=\"keep ; this\"\n SET Y=A+B\n WRITE \"a \"\" ; b\",!\n QUIT\n"
         );
     }
 
