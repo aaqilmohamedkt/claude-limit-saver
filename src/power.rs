@@ -5081,6 +5081,86 @@ fn strip_io_comments(line: &str, block: &mut bool, triple: &mut bool) -> String 
     }
 }
 
+/// Strip Oz `%` line comments and `/* ... */` block
+/// comments (carried in `block`). Markers inside
+/// `"..."` strings and `'...'` quoted atoms (backslash
+/// escapes) and `&x` character literals are content.
+/// Removing a block comment does not glue tokens.
+fn strip_oz_comments(line: &str, block: &mut bool) -> String {
+    let started_block = *block;
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<char> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if *block {
+            if chars[i..].starts_with(&['*', '/']) {
+                i += 2;
+                *block = false;
+                if out.last().is_some_and(|c| !c.is_whitespace())
+                    && chars.get(i).is_some_and(|c| !c.is_whitespace())
+                {
+                    out.push(' ');
+                }
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if chars[i] == '%' {
+            break;
+        }
+        if chars[i..].starts_with(&['/', '*']) {
+            *block = true;
+            i += 2;
+            continue;
+        }
+        if chars[i] == '&' && i + 1 < chars.len() {
+            // Character literal: &% , &\\n , &\\x41; etc.
+            out.push('&');
+            i += 1;
+            if chars[i] == '\\' {
+                while i < chars.len() {
+                    out.push(chars[i]);
+                    let done =
+                        chars[i] == ';' || !chars[i].is_ascii_alphanumeric() && chars[i] != '\\';
+                    i += 1;
+                    if done {
+                        break;
+                    }
+                }
+            } else {
+                out.push(chars[i]);
+                i += 1;
+            }
+            continue;
+        }
+        if chars[i] == '"' || chars[i] == '\'' {
+            let quote = chars[i];
+            out.push(quote);
+            i += 1;
+            while i < chars.len() {
+                out.push(chars[i]);
+                i += 1;
+                if chars[i - 1] == '\\' && i < chars.len() {
+                    out.push(chars[i]);
+                    i += 1;
+                } else if chars[i - 1] == quote {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    let text: String = out.iter().collect();
+    if started_block {
+        text.trim().to_string()
+    } else {
+        text.trim_end().to_string()
+    }
+}
+
 /// Strip a Rebol/Red `;` line comment. Markers inside
 /// `"..."` strings and `#"c"` character literals (`^`
 /// escapes the next character, so `^"` does not end a
@@ -6774,6 +6854,10 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     let io_lang = lang_lower == "io";
     let mut io_block = false;
     let mut io_triple = false;
+    // Oz: `%` and `/* ... */` comments; markers in
+    // strings, quoted atoms and `&x` chars are content.
+    let oz_lang = matches!(lang_lower.as_str(), "oz" | "mozart");
+    let mut oz_block = false;
     let mut q_block = false;
     // SAS: `* ... ;` / `%* ... ;` statement and `/* ... */`
     // block comments; markers in strings and DATALINES data
@@ -7240,6 +7324,17 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             let was_triple = io_triple;
             let stripped = strip_io_comments(line, &mut io_block, &mut io_triple);
             if stripped.trim().is_empty() && !was_triple {
+                continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if oz_lang {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let stripped = strip_oz_comments(line, &mut oz_block);
+            if stripped.trim().is_empty() {
                 continue;
             }
             out_lines.push(stripped);
@@ -11505,6 +11600,20 @@ mod tests {
         assert_eq!(
             minify_code(f, "factor"),
             "USE: math ;\n: sq ( x -- y ) dup * ;\n\"keep ! this \\\"q\\\"\" print CHAR: ! emit set!\n\"\"\"multi ! keep\nline ! keep\"\"\" print\n"
+        );
+    }
+
+    #[test]
+    fn minify_oz_percent_comments_keep_strings() {
+        // Oz was an unknown language, so `%` comments were
+        // kept. They strip (as do `/* ... */` blocks),
+        // while markers in strings, quoted atoms and `&x`
+        // character literals are content and removing a
+        // block comment must not glue tokens.
+        let code = "% header\ndeclare X = 1 % set x\nY = \"100% /* keep */ \\\"q\\\"\" % tail\nZ = 'atom % keep' C = &% D = &\\n % tail2\n/* block\n comment */ W = a/*glued*/b\n";
+        assert_eq!(
+            minify_code(code, "oz"),
+            "declare X = 1\nY = \"100% /* keep */ \\\"q\\\"\"\nZ = 'atom % keep' C = &% D = &\\n\nW = a b\n"
         );
     }
 

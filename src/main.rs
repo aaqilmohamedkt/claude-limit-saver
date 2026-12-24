@@ -493,6 +493,7 @@ fn lang_of(args: &[String], text: &str) -> String {
             "reb" | "rebol" | "red" | "reds" => Some("rebol"),
             "self" => Some("self"),
             "io" => Some("io"),
+            "oz" => Some("oz"),
             "sas" => Some("sas"),
             "do" | "ado" | "mata" => Some("stata"),
             "jl" => Some("julia"),
