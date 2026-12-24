@@ -4990,6 +4990,97 @@ fn strip_factor_comments(line: &str, triple: &mut bool) -> String {
     out.iter().collect::<String>().trim_end().to_string()
 }
 
+/// Strip Io `#` and `//` line comments and `/* ... */`
+/// block comments (carried in `block`). Markers inside
+/// `"..."` strings (backslash escapes) and
+/// `"""..."""` triple-quoted strings (may span lines,
+/// carried in `triple`, bodies verbatim) are content.
+/// Removing a block comment does not glue tokens.
+fn strip_io_comments(line: &str, block: &mut bool, triple: &mut bool) -> String {
+    let started_block = *block;
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<char> = Vec::new();
+    let mut i = 0;
+    if *triple {
+        while i < chars.len() {
+            if chars[i..].starts_with(&['"', '"', '"']) {
+                out.extend_from_slice(&chars[i..i + 3]);
+                i += 3;
+                *triple = false;
+                break;
+            }
+            out.push(chars[i]);
+            i += 1;
+        }
+        if *triple {
+            return out.iter().collect();
+        }
+    }
+    while i < chars.len() {
+        if *block {
+            if chars[i..].starts_with(&['*', '/']) {
+                i += 2;
+                *block = false;
+                if out.last().is_some_and(|c| !c.is_whitespace())
+                    && chars.get(i).is_some_and(|c| !c.is_whitespace())
+                {
+                    out.push(' ');
+                }
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if chars[i] == '#' || chars[i..].starts_with(&['/', '/']) {
+            break;
+        }
+        if chars[i..].starts_with(&['/', '*']) {
+            *block = true;
+            i += 2;
+            continue;
+        }
+        if chars[i] == '"' {
+            if chars[i..].starts_with(&['"', '"', '"']) {
+                match (i + 3..chars.len().saturating_sub(2))
+                    .find(|&k| chars[k..].starts_with(&['"', '"', '"']))
+                {
+                    Some(k) => {
+                        out.extend_from_slice(&chars[i..k + 3]);
+                        i = k + 3;
+                    }
+                    None => {
+                        out.extend_from_slice(&chars[i..]);
+                        *triple = true;
+                        i = chars.len();
+                    }
+                }
+                continue;
+            }
+            out.push('"');
+            i += 1;
+            while i < chars.len() {
+                out.push(chars[i]);
+                i += 1;
+                if chars[i - 1] == '\\' && i < chars.len() {
+                    out.push(chars[i]);
+                    i += 1;
+                } else if chars[i - 1] == '"' {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    let text: String = out.iter().collect();
+    if started_block {
+        text.trim().to_string()
+    } else {
+        text.trim_end().to_string()
+    }
+}
+
 /// Strip a Rebol/Red `;` line comment. Markers inside
 /// `"..."` strings and `#"c"` character literals (`^`
 /// escapes the next character, so `^"` does not end a
@@ -6678,6 +6769,11 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     let self_lang = lang_lower == "self";
     let mut self_comment = false;
     let mut self_string = false;
+    // Io: `#`, `//` and `/* ... */` comments; markers in
+    // strings and triple-quoted strings are content.
+    let io_lang = lang_lower == "io";
+    let mut io_block = false;
+    let mut io_triple = false;
     let mut q_block = false;
     // SAS: `* ... ;` / `%* ... ;` statement and `/* ... */`
     // block comments; markers in strings and DATALINES data
@@ -7132,6 +7228,18 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             let was_string = self_string;
             let stripped = strip_self_comments(line, &mut self_comment, &mut self_string);
             if stripped.trim().is_empty() && !was_string {
+                continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if io_lang {
+            if line.trim().is_empty() && !io_triple {
+                continue;
+            }
+            let was_triple = io_triple;
+            let stripped = strip_io_comments(line, &mut io_block, &mut io_triple);
+            if stripped.trim().is_empty() && !was_triple {
                 continue;
             }
             out_lines.push(stripped);
@@ -11397,6 +11505,20 @@ mod tests {
         assert_eq!(
             minify_code(f, "factor"),
             "USE: math ;\n: sq ( x -- y ) dup * ;\n\"keep ! this \\\"q\\\"\" print CHAR: ! emit set!\n\"\"\"multi ! keep\nline ! keep\"\"\" print\n"
+        );
+    }
+
+    #[test]
+    fn minify_io_hash_comments_keep_strings() {
+        // Io was an unknown language, so `#` comments were
+        // kept. They strip (as do `//` and `/* ... */`),
+        // while markers in strings and triple-quoted
+        // strings (multi-line bodies verbatim) are content
+        // and removing a block comment must not glue tokens.
+        let code = "# header\nx := 1 # set x\ny := \"# keep // /* \\\"q\\\"\" // tail\n/* block\n comment */ z := a/*glued*/b\nw := \"\"\"triple # keep\n\nline // keep\"\"\" # tail\n";
+        assert_eq!(
+            minify_code(code, "io"),
+            "x := 1\ny := \"# keep // /* \\\"q\\\"\"\nz := a b\nw := \"\"\"triple # keep\n\nline // keep\"\"\"\n"
         );
     }
 

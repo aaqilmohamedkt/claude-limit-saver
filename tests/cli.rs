@@ -1924,6 +1924,18 @@ fn code_rebol_comments_inferred_from_extension() {
 }
 
 #[test]
+fn code_io_comments_inferred_from_extension() {
+    // .io infers Io: `#` comments dropped, markers in
+    // strings kept.
+    let path = std::env::temp_dir().join("clsaver-io-test.io");
+    std::fs::write(&path, "# header\nx := \"# keep\" # tail\n").unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "x := \"# keep\"\n");
+}
+
+#[test]
 fn code_self_comments_inferred_from_extension() {
     // .self infers Self: `"..."` comments dropped,
     // markers in strings kept.
