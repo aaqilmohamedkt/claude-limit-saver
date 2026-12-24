@@ -1332,3 +1332,22 @@ fn code_d_nested_plus_comments() {
         "void main() { writeln(\"keep // this\"); }\nstring t = q{ int y; // keep\n\n};\n"
     );
 }
+
+#[test]
+fn code_crystal_hash_comments_and_heredocs() {
+    // .cr infers crystal: `#` comments are dropped string-aware,
+    // heredoc bodies stay verbatim.
+    let path = std::env::temp_dir().join("clsaver-crystal-test.cr");
+    std::fs::write(
+        &path,
+        "# comment\nx = \"keep # this\" # tail\ny = <<~EOS\nbody # keep\n\nEOS\nputs x\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "x = \"keep # this\"\ny = <<~EOS\nbody # keep\n\nEOS\nputs x\n"
+    );
+}

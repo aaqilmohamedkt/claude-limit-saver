@@ -1520,6 +1520,265 @@ fn d_no_glue(chars: &[char], i: usize, out: &mut Vec<char>) {
     }
 }
 
+/// End index (exclusive) of a Crystal `#{...}` interpolation hole
+/// whose body starts at `j`; nested strings, char literals,
+/// %-literals and braces are scanned as code.
+fn crystal_hole_end(chars: &[char], mut j: usize) -> usize {
+    let mut depth = 1usize;
+    while j < chars.len() {
+        match chars[j] {
+            '"' => j = crystal_string_end(chars, j),
+            '\'' | '`' => j = crystal_quoted_end(chars, j, chars[j]),
+            '%' => match crystal_percent_end(chars, j, true) {
+                Some(end) => j = end,
+                None => j += 1,
+            },
+            '{' => {
+                depth += 1;
+                j += 1;
+            }
+            '}' => {
+                depth -= 1;
+                j += 1;
+                if depth == 0 {
+                    return j;
+                }
+            }
+            _ => j += 1,
+        }
+    }
+    chars.len()
+}
+
+/// End index (exclusive) of a Crystal double-quoted string
+/// starting at `i`; `\` escapes and `#{...}` holes (whose nested
+/// strings may reuse the quote) are honoured.
+fn crystal_string_end(chars: &[char], i: usize) -> usize {
+    let mut j = i + 1;
+    while j < chars.len() {
+        match chars[j] {
+            '\\' => j += 2,
+            '#' if chars.get(j + 1) == Some(&'{') => j = crystal_hole_end(chars, j + 2),
+            '"' => return j + 1,
+            _ => j += 1,
+        }
+    }
+    chars.len()
+}
+
+/// End index (exclusive) of a Crystal char literal (`'#'`) or
+/// backtick command starting at `i`; backslash escapes apply and
+/// backticks interpolate like strings.
+fn crystal_quoted_end(chars: &[char], i: usize, quote: char) -> usize {
+    let mut j = i + 1;
+    while j < chars.len() {
+        match chars[j] {
+            '\\' => j += 2,
+            '#' if quote == '`' && chars.get(j + 1) == Some(&'{') => {
+                j = crystal_hole_end(chars, j + 2)
+            }
+            c if c == quote => return j + 1,
+            _ => j += 1,
+        }
+    }
+    chars.len()
+}
+
+/// End index (exclusive) of a Crystal %-literal at `i`
+/// (`%w(...)`, `%q{...}`, `%r/.../`, `%(...)`), or None when the
+/// `%` is the modulo operator. Paired delimiters nest, `\`
+/// escapes, and interpolating forms (`%Q`, `%r`, bare `%`) scan
+/// `#{...}` holes as code. A bare-delimiter form needs an
+/// operator/opening before it, so `a % (b)` stays modulo.
+fn crystal_percent_end(chars: &[char], i: usize, in_hole: bool) -> Option<usize> {
+    let (interp, open_at) = match chars.get(i + 1) {
+        Some(c @ ('q' | 'w' | 'i')) => {
+            let _ = c;
+            (false, i + 2)
+        }
+        Some('Q' | 'r' | 'x') => (true, i + 2),
+        Some(_) => (true, i + 1),
+        None => return None,
+    };
+    let open = *chars.get(open_at)?;
+    if open.is_ascii_alphanumeric() || open == ' ' || open == '=' {
+        return None;
+    }
+    if open_at == i + 1 && !in_hole {
+        // Bare form: only a literal after an operator/opening or
+        // at line start, never after a value (modulo).
+        let prev = chars[..i].iter().rev().find(|c| **c != ' ' && **c != '\t');
+        match prev {
+            None => {}
+            Some(c)
+                if !(c.is_ascii_alphanumeric()
+                    || matches!(c, '_' | ')' | ']' | '}' | '"' | '\'')) => {}
+            Some(_) => return None,
+        }
+    }
+    let close = match open {
+        '(' => ')',
+        '[' => ']',
+        '{' => '}',
+        '<' => '>',
+        c => c,
+    };
+    let mut depth = 1usize;
+    let mut j = open_at + 1;
+    while j < chars.len() {
+        match chars[j] {
+            '\\' => j += 2,
+            '#' if interp && chars.get(j + 1) == Some(&'{') => j = crystal_hole_end(chars, j + 2),
+            c if c == open && open != close => {
+                depth += 1;
+                j += 1;
+            }
+            c if c == close => {
+                depth -= 1;
+                j += 1;
+                if depth == 0 {
+                    // Regex modifiers trail a %r literal.
+                    if chars.get(i + 1) == Some(&'r') {
+                        while chars.get(j).is_some_and(|c| c.is_ascii_alphabetic()) {
+                            j += 1;
+                        }
+                    }
+                    return Some(j);
+                }
+            }
+            _ => j += 1,
+        }
+    }
+    Some(chars.len())
+}
+
+/// Strip a Crystal `#` comment from a line, keeping `#` inside
+/// strings (with `#{...}` holes), char literals, backtick
+/// commands, %-literals and regex literals. A `<<-EOS`/`<<~EOS`
+/// heredoc opener (optionally quoted) queues its label in
+/// `heredocs` so the caller keeps the body verbatim; `<<` shifts
+/// (`arr << item`, `a <<-1`) queue nothing. Anything
+/// unterminated keeps the rest of the line.
+fn strip_crystal_comments(line: &str, heredocs: &mut Vec<(String, bool)>) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '#' {
+            return chars[..i].iter().collect::<String>().trim_end().to_string();
+        }
+        if c == '"' {
+            i = crystal_string_end(&chars, i);
+            continue;
+        }
+        if c == '\'' || c == '`' {
+            i = crystal_quoted_end(&chars, i, c);
+            continue;
+        }
+        if c == '%' {
+            if let Some(end) = crystal_percent_end(&chars, i, false) {
+                i = end;
+                continue;
+            }
+        }
+        if c == '/' {
+            // Regex literal only where a value cannot precede it
+            // (after an operator/opening/keyword or at line
+            // start); otherwise `/` is division.
+            let prev = chars[..i].iter().rev().find(|c| **c != ' ' && **c != '\t');
+            let prev_word: String = chars[..i]
+                .iter()
+                .rev()
+                .skip_while(|c| **c == ' ' || **c == '\t')
+                .take_while(|c| c.is_ascii_alphanumeric() || **c == '_')
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            let regex_pos = match prev {
+                None => true,
+                Some(c) if c.is_ascii_alphanumeric() || *c == '_' => matches!(
+                    prev_word.as_str(),
+                    "return"
+                        | "if"
+                        | "unless"
+                        | "while"
+                        | "until"
+                        | "when"
+                        | "case"
+                        | "and"
+                        | "or"
+                        | "not"
+                ),
+                Some(c) => !matches!(c, ')' | ']' | '}' | '"' | '\''),
+            };
+            if regex_pos {
+                let mut j = i + 1;
+                let mut in_class = false;
+                while j < chars.len() {
+                    match chars[j] {
+                        '\\' => j += 2,
+                        '#' if chars.get(j + 1) == Some(&'{') => {
+                            j = crystal_hole_end(&chars, j + 2)
+                        }
+                        '[' => {
+                            in_class = true;
+                            j += 1;
+                        }
+                        ']' => {
+                            in_class = false;
+                            j += 1;
+                        }
+                        '/' if !in_class => {
+                            j += 1;
+                            while chars.get(j).is_some_and(|c| c.is_ascii_alphabetic()) {
+                                j += 1;
+                            }
+                            break;
+                        }
+                        _ => j += 1,
+                    }
+                }
+                i = j.min(chars.len());
+                continue;
+            }
+        }
+        if c == '<' && chars.get(i + 1) == Some(&'<') {
+            // Heredoc opener: <<-IDENT / <<~IDENT, optionally
+            // quoted. The identifier must start with a letter or
+            // underscore, so `a <<-1` (shift) queues nothing.
+            let mut j = i + 2;
+            if matches!(chars.get(j), Some('-' | '~')) {
+                j += 1;
+                let quote = match chars.get(j) {
+                    Some(q @ ('"' | '\'')) => {
+                        j += 1;
+                        Some(*q)
+                    }
+                    _ => None,
+                };
+                let start = j;
+                while chars
+                    .get(j)
+                    .is_some_and(|c| c.is_ascii_alphanumeric() || *c == '_')
+                {
+                    j += 1;
+                }
+                if j > start
+                    && (chars[start].is_ascii_alphabetic() || chars[start] == '_')
+                    && quote.is_none_or(|q| chars.get(j) == Some(&q))
+                {
+                    heredocs.push((chars[start..j].iter().collect(), true));
+                    i = if quote.is_some() { j + 1 } else { j };
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    line.to_string()
+}
+
 /// Strip a trailing `#` comment from a hash-language line, keeping
 /// `#` inside quotes and `#` glued to a word (URL fragments, shell
 /// `${var#pat}`). `triple` carries Python/Julia `"""`/`'''` state
@@ -3331,6 +3590,9 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     // their bodies verbatim.
     let d_lang = lang_lower == "d";
     let mut d_state = DState::default();
+    // Crystal: `#` comments; heredoc bodies are string content
+    // (queued in label_heredocs), `#` in strings/%-literals kept.
+    let crystal_lang = matches!(lang_lower.as_str(), "crystal" | "cr");
     let mut ps_block = false;
     let mut ps_here: Option<char> = None;
     // Perl: POD blocks (`=head1` ... `=cut`) are documentation,
@@ -3485,6 +3747,21 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             }
             let stripped = strip_d_comments(line, &mut d_state);
             if stripped.trim().is_empty() && !d_state.verbatim() {
+                continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if crystal_lang {
+            if line.trim_start().starts_with("#!") {
+                out_lines.push(line.to_string());
+                continue;
+            }
+            if line.trim().is_empty() {
+                continue;
+            }
+            let stripped = strip_crystal_comments(line, &mut label_heredocs);
+            if stripped.trim().is_empty() {
                 continue;
             }
             out_lines.push(stripped);
@@ -7142,6 +7419,19 @@ mod tests {
         assert_eq!(
             minify_code(d, "d"),
             "void main() { writeln(\"keep // this\"); }\nstring a = `raw /* keep */`;  int x = 1;\nstring b = r\"keep /+ this\";\nchar c = '/';\nstring t = q{ writeln(\"}\"); // keep\n\n  int y; };\nstring h = q\"EOS\nbody // keep\n\nEOS\";\nint z = a b;\n"
+        );
+    }
+
+    #[test]
+    fn minify_crystal_hash_comments_and_heredocs() {
+        // Crystal `#` comments were kept (unknown language) and
+        // heredoc blank lines dropped. `#` inside strings,
+        // `#{...}` holes, char literals, %-literals and regexes
+        // is content; shifts queue no heredoc.
+        let cr = "# comment\nx = \"keep # this #{d[\"a # b\"]}\" # tail\nc = '#'\nw = %w(one #two) # tail\nr = /a#b/ # tail\ny = <<-EOS\nbody # keep\n\n  EOS\narr << item # tail\nputs x # tail\n";
+        assert_eq!(
+            minify_code(cr, "crystal"),
+            "x = \"keep # this #{d[\"a # b\"]}\"\nc = '#'\nw = %w(one #two)\nr = /a#b/\ny = <<-EOS\nbody # keep\n\n  EOS\narr << item\nputs x\n"
         );
     }
 
