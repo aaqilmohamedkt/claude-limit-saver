@@ -3617,6 +3617,108 @@ fn strip_lisp_comments(
     out.iter().collect::<String>().trim_end().to_string()
 }
 
+/// Strip Pascal `{ ... }`, `(* ... *)` and `//` comments from a
+/// line, keeping markers inside `'...'` strings (`''` is an
+/// escaped quote; strings do not span lines) and keeping compiler
+/// directives (`{$IFDEF ...}`, `(*$R ...*)`) verbatim, since they
+/// change what compiles. `block` carries an unterminated block
+/// across lines (`Some(true)` = brace, `Some(false)` = paren-star;
+/// Pascal comments do not nest). Removing a block must not glue
+/// tokens together. Anything unterminated keeps the rest.
+fn strip_pascal_comments(line: &str, block: &mut Option<bool>) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<char> = Vec::new();
+    let mut i = 0;
+    let mut skip_spaces = false;
+    while i < chars.len() {
+        if let Some(brace) = *block {
+            let closes = if brace {
+                chars[i] == '}'
+            } else {
+                chars[i] == '*' && chars.get(i + 1) == Some(&')')
+            };
+            if closes {
+                i += if brace { 1 } else { 2 };
+                *block = None;
+                if out.iter().all(|c| c.is_whitespace()) {
+                    skip_spaces = true;
+                } else if out.last().is_some_and(|c| !c.is_whitespace())
+                    && chars.get(i).is_some_and(|c| !c.is_whitespace())
+                {
+                    out.push(' ');
+                }
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if skip_spaces {
+            if chars[i].is_whitespace() {
+                i += 1;
+                continue;
+            }
+            skip_spaces = false;
+        }
+        let directive = (chars[i] == '{' && chars.get(i + 1) == Some(&'$'))
+            || (chars[i] == '('
+                && chars.get(i + 1) == Some(&'*')
+                && chars.get(i + 2) == Some(&'$'));
+        if directive {
+            // Compiler directive: keep through its closer verbatim.
+            let brace = chars[i] == '{';
+            while i < chars.len() {
+                let closes = if brace {
+                    chars[i] == '}'
+                } else {
+                    chars[i] == '*' && chars.get(i + 1) == Some(&')')
+                };
+                out.push(chars[i]);
+                i += 1;
+                if closes {
+                    if !brace {
+                        out.push(')');
+                        i += 1;
+                    }
+                    break;
+                }
+            }
+            continue;
+        }
+        match chars[i] {
+            '{' => {
+                *block = Some(true);
+                i += 1;
+            }
+            '(' if chars.get(i + 1) == Some(&'*') => {
+                *block = Some(false);
+                i += 2;
+            }
+            '/' if chars.get(i + 1) == Some(&'/') => break,
+            '\'' => {
+                out.push('\'');
+                i += 1;
+                while i < chars.len() {
+                    out.push(chars[i]);
+                    i += 1;
+                    if chars[i - 1] == '\'' {
+                        if chars.get(i) == Some(&'\'') {
+                            out.push('\'');
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out.iter().collect::<String>().trim_end().to_string()
+}
+
 /// Code-aware minification preserving semantics: strips comments
 /// (string-aware for //, /* */, trailing #, markup `<!-- -->` and OCaml `(* *)`;
 /// JS regex literals, Rust raw strings, PHP heredocs, CSS
@@ -3805,6 +3907,14 @@ pub fn minify_code(code: &str, lang: &str) -> String {
         );
     let mut lisp_block = 0usize;
     let mut lisp_string = false;
+    // Pascal/Delphi: `{ ... }`, `(* ... *)` and `//` comments;
+    // `{$...}` compiler directives are kept, markers inside
+    // `'...'` strings are content.
+    let pascal_lang = matches!(
+        lang_lower.as_str(),
+        "pascal" | "delphi" | "objectpascal" | "fpc" | "pas" | "pp"
+    );
+    let mut pascal_block: Option<bool> = None;
     let mut ps_block = false;
     let mut ps_here: Option<char> = None;
     // Perl: POD blocks (`=head1` ... `=cut`) are documentation,
@@ -4006,6 +4116,17 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             }
             let stripped =
                 strip_lisp_comments(line, &mut lisp_block, &mut lisp_string, clojure_lang);
+            if stripped.trim().is_empty() {
+                continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if pascal_lang {
+            if line.trim().is_empty() && pascal_block.is_none() {
+                continue;
+            }
+            let stripped = strip_pascal_comments(line, &mut pascal_block);
             if stripped.trim().is_empty() {
                 continue;
             }
@@ -7708,6 +7829,19 @@ mod tests {
         assert_eq!(
             minify_code(clj, "clojure"),
             "(def s \"keep ; this\")\n(def c \\;)\n(def r #\"a;b\")\n"
+        );
+    }
+
+    #[test]
+    fn minify_pascal_brace_and_paren_comments_keep_strings() {
+        // Pascal `{ }` / `(* *)` comments were kept (unknown
+        // language). Markers inside `'...'` strings (`''` escape)
+        // are content, `{$...}` directives stay, and removing a
+        // block must not glue tokens together.
+        let pas = "{ comment }\nprogram Demo; { trailing }\n{$IFDEF DEBUG}\nvar s: string = 'keep { this } (* and *) // it''s';\n(* block\nstill comment *) writeln(s); // tail\nvar x: Integer = a{mid}b;\n(*$R *.res*)\nend.\n";
+        assert_eq!(
+            minify_code(pas, "pascal"),
+            "program Demo;\n{$IFDEF DEBUG}\nvar s: string = 'keep { this } (* and *) // it''s';\nwriteln(s);\nvar x: Integer = a b;\n(*$R *.res*)\nend.\n"
         );
     }
 

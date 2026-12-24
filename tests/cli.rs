@@ -1387,3 +1387,22 @@ fn code_lisp_semicolon_comments() {
         "(define s \"keep ; this\")\n(define c #\\;)\n"
     );
 }
+
+#[test]
+fn code_pascal_brace_comments() {
+    // .pas infers pascal: `{ }`/`(* *)` comments are dropped
+    // string-aware, directives kept.
+    let path = std::env::temp_dir().join("clsaver-pascal-test.pas");
+    std::fs::write(
+        &path,
+        "{ comment }\nprogram Demo; { trailing }\nvar s: string = 'keep { this }';\nbegin writeln(s); (* tail *) end.\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "program Demo;\nvar s: string = 'keep { this }';\nbegin writeln(s);  end.\n"
+    );
+}

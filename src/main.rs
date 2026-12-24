@@ -464,6 +464,7 @@ fn lang_of(args: &[String], text: &str) -> String {
             "lisp" | "el" => Some("lisp"),
             "scm" | "rkt" => Some("scheme"),
             "clj" | "cljs" | "cljc" | "edn" => Some("clojure"),
+            "pas" | "pp" | "dpr" | "dpk" | "lpr" => Some("pascal"),
             "jl" => Some("julia"),
             "ps1" | "psm1" => Some("powershell"),
             "mk" => Some("make"),
