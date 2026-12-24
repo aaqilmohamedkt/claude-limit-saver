@@ -444,6 +444,7 @@ fn lang_of(args: &[String], text: &str) -> String {
         let by_name = match name.as_str() {
             "dockerfile" => Some("dockerfile"),
             "makefile" | "gnumakefile" => Some("make"),
+            ".vimrc" | "vimrc" | "_vimrc" | ".gvimrc" | "gvimrc" => Some("vim"),
             _ => None,
         };
         let ext = name.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
@@ -468,6 +469,7 @@ fn lang_of(args: &[String], text: &str) -> String {
             "f90" | "f95" | "f03" | "f08" | "f18" => Some("fortran"),
             "tex" | "sty" | "cls" | "ltx" => Some("latex"),
             "vhd" | "vhdl" => Some("vhdl"),
+            "vim" => Some("vim"),
             "jl" => Some("julia"),
             "ps1" | "psm1" => Some("powershell"),
             "mk" => Some("make"),

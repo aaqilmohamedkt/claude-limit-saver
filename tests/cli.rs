@@ -1460,6 +1460,25 @@ fn code_vhdl_comments_inferred_from_extension() {
 }
 
 #[test]
+fn code_vim_comments_inferred_from_extension() {
+    // .vim infers Vimscript: `"` comments dropped, strings and
+    // mapping right-hand sides kept.
+    let path = std::env::temp_dir().join("clsaver-vim-test.vim");
+    std::fs::write(
+        &path,
+        "\" comment\nset number \" tail\nlet g:x = \"keep \\\" this\" \" tail\nnnoremap <leader>y \"+y\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "set number\nlet g:x = \"keep \\\" this\"\nnnoremap <leader>y \"+y\n"
+    );
+}
+
+#[test]
 fn code_tex_percent_comments_inferred_from_extension() {
     // .tex infers LaTeX: % comments dropped, \% kept, blank
     // line (paragraph break) preserved.

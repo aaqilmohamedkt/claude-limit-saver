@@ -3422,6 +3422,433 @@ fn cs_hole_scan(chars: &[char], start: usize, stack: &mut Vec<CsHoleFrame>) -> u
     j
 }
 
+/// Scan a Vim double-quoted string starting at `chars[i] == '"'`,
+/// appending it to `out` and returning the index just past it.
+/// Backslash escapes the next char. With `interp` (Vim9 `$"..."`),
+/// `{...}` holes are code: quotes inside a hole start nested
+/// strings instead of closing this one, and `{{`/`}}` are literal.
+fn scan_vim_dq(chars: &[char], mut i: usize, out: &mut Vec<char>, interp: bool) -> usize {
+    out.push('"');
+    i += 1;
+    let mut hole = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if hole > 0 {
+            match c {
+                '"' => {
+                    i = scan_vim_dq(chars, i, out, false);
+                    continue;
+                }
+                '\'' => {
+                    i = scan_vim_sq(chars, i, out);
+                    continue;
+                }
+                '{' => hole += 1,
+                '}' => hole -= 1,
+                _ => {}
+            }
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        match c {
+            '\\' if i + 1 < chars.len() => {
+                out.push(c);
+                out.push(chars[i + 1]);
+                i += 2;
+            }
+            '"' => {
+                out.push(c);
+                return i + 1;
+            }
+            '{' if interp && chars.get(i + 1) == Some(&'{') => {
+                out.push('{');
+                out.push('{');
+                i += 2;
+            }
+            '}' if interp && chars.get(i + 1) == Some(&'}') => {
+                out.push('}');
+                out.push('}');
+                i += 2;
+            }
+            '{' if interp => {
+                hole = 1;
+                out.push(c);
+                i += 1;
+            }
+            _ => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    i
+}
+
+/// Scan a Vim single-quoted string starting at `chars[i] == '\''`
+/// (`''` is an escaped quote; backslashes are literal).
+fn scan_vim_sq(chars: &[char], mut i: usize, out: &mut Vec<char>) -> usize {
+    out.push('\'');
+    i += 1;
+    while i < chars.len() {
+        out.push(chars[i]);
+        if chars[i] == '\'' {
+            if chars.get(i + 1) == Some(&'\'') {
+                out.push('\'');
+                i += 2;
+            } else {
+                return i + 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    i
+}
+
+/// Strip a Vimscript line comment: legacy `"` (Vim9 `#` when
+/// `vim9`), keeping markers inside `"..."`/`'...'` strings. A
+/// quote only starts a string where an expression is expected
+/// (after an operator, `(`, `,`, `echo`, `return`, ...); after a
+/// complete value/command and whitespace it is the comment. That
+/// is what separates `echo "hi"` from `set number " show them`.
+/// Mapping/abbreviation/menu/`normal`/substitute lines are kept
+/// verbatim: their right-hand side is literal keystrokes or a
+/// pattern, and a `"` there is never a comment. `@"` is the
+/// unnamed register, `'<,'>` range marks are not strings, and
+/// `==#`/`=~#` comparison modifiers keep expecting an operand.
+/// Returns the stripped line plus a heredoc `(marker, trim)` when
+/// the line opens one (`let x =<< trim EOF`, `lua << EOF`); the
+/// caller keeps the body verbatim until the marker line.
+fn strip_vim_comments(line: &str, vim9: bool) -> (String, Option<(String, bool)>) {
+    // Verbatim-command check: skip modifiers and any range/count
+    // prefix, then look at the command word.
+    let trimmed = line.trim_start().trim_start_matches(':');
+    let mut rest = trimmed;
+    loop {
+        let word_end = rest
+            .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .unwrap_or(rest.len());
+        let word = &rest[..word_end];
+        if matches!(
+            word,
+            "silent"
+                | "verbose"
+                | "noautocmd"
+                | "keepalt"
+                | "keepjumps"
+                | "keepmarks"
+                | "keeppatterns"
+                | "lockmarks"
+                | "aboveleft"
+                | "belowright"
+                | "topleft"
+                | "botright"
+                | "vertical"
+                | "tab"
+                | "confirm"
+                | "hide"
+        ) {
+            rest = rest[word_end..].trim_start_matches('!').trim_start();
+        } else {
+            break;
+        }
+    }
+    // Range/count prefix: digits, %, $, ., ,, ;, +, -, marks.
+    let mut cmd = rest;
+    {
+        let cs: Vec<char> = rest.chars().collect();
+        let mut j = 0;
+        while j < cs.len()
+            && (cs[j].is_ascii_digit()
+                || matches!(cs[j], '%' | '$' | '.' | ',' | ';' | '+' | '-' | ' ' | '\t'))
+        {
+            j += 1;
+        }
+        // '<,'> style marks inside a range.
+        while j + 1 < cs.len() && (cs[j] == '\'' || cs[j] == '`') && !cs[j + 1].is_whitespace() {
+            j += 2;
+            while j < cs.len()
+                && (cs[j].is_ascii_digit() || matches!(cs[j], ',' | ';' | '+' | '-' | ' ' | '\t'))
+            {
+                j += 1;
+            }
+        }
+        if j > 0 && j < cs.len() {
+            cmd = &rest[rest.char_indices().nth(j).map_or(rest.len(), |(b, _)| b)..];
+        }
+    }
+    let cmd_word_end = cmd
+        .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .unwrap_or(cmd.len());
+    let cmd_word = &cmd[..cmd_word_end];
+    let after_cmd = cmd[cmd_word_end..].trim_start_matches('!');
+    let verbatim_cmd = matches!(
+        cmd_word,
+        "map"
+            | "noremap"
+            | "nmap"
+            | "nnoremap"
+            | "vmap"
+            | "vnoremap"
+            | "xmap"
+            | "xnoremap"
+            | "smap"
+            | "snoremap"
+            | "omap"
+            | "onoremap"
+            | "imap"
+            | "inoremap"
+            | "cmap"
+            | "cnoremap"
+            | "lmap"
+            | "lnoremap"
+            | "tmap"
+            | "tnoremap"
+            | "normal"
+            | "abbreviate"
+            | "ab"
+            | "noreabbrev"
+            | "iabbrev"
+            | "inoreabbrev"
+            | "cabbrev"
+            | "cnoreabbrev"
+            | "menu"
+            | "nmenu"
+            | "vmenu"
+            | "xmenu"
+            | "smenu"
+            | "omenu"
+            | "imenu"
+            | "cmenu"
+            | "amenu"
+            | "anoremenu"
+            | "noremenu"
+            | "nnoremenu"
+            | "vnoremenu"
+            | "inoremenu"
+    ) || (matches!(
+        cmd_word,
+        "s" | "substitute" | "smagic" | "snomagic" | "g" | "global" | "v" | "vglobal"
+    ) && after_cmd
+        .chars()
+        .next()
+        .is_some_and(|c| !c.is_alphanumeric() && c != '_' && c != ' ' && c != '\t'))
+        || (matches!(cmd_word, "syn" | "syntax")
+            && matches!(
+                after_cmd.split_whitespace().next(),
+                Some("match" | "region")
+            ));
+    if verbatim_cmd {
+        return (line.trim_end().to_string(), None);
+    }
+
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<char> = Vec::new();
+    let mut i = 0;
+    // A continuation line (`\ ...`) resumes an expression.
+    let mut expect_expr = line.trim_start().starts_with('\\');
+    let mut prev_word = String::new();
+    let mut heredoc: Option<(String, bool)> = None;
+    let heredoc_cmd = matches!(
+        cmd_word,
+        "lua" | "python" | "python3" | "py" | "py3" | "ruby" | "perl" | "tcl" | "mzscheme"
+    );
+    while i < chars.len() {
+        let c = chars[i];
+        if c.is_whitespace() {
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        let preceded_ws = i == 0 || chars[i - 1].is_whitespace();
+        let prev_sig = out.iter().rev().find(|ch| !ch.is_whitespace()).copied();
+        // Heredoc opener: `=<< [trim] MARKER` or `lua << MARKER`.
+        if c == '<' && chars.get(i + 1) == Some(&'<') && (prev_sig == Some('=') || heredoc_cmd) {
+            let mut j = i + 2;
+            while j < chars.len() && chars[j].is_whitespace() {
+                j += 1;
+            }
+            let mut trim = false;
+            let word_at = |from: usize| -> (String, usize) {
+                let mut k = from;
+                while k < chars.len() && (chars[k].is_alphanumeric() || chars[k] == '_') {
+                    k += 1;
+                }
+                (chars[from..k].iter().collect(), k)
+            };
+            let (mut marker, mut after) = word_at(j);
+            if marker == "trim" {
+                trim = true;
+                j = after;
+                while j < chars.len() && chars[j].is_whitespace() {
+                    j += 1;
+                }
+                (marker, after) = word_at(j);
+            }
+            let tail: String = chars[after..].iter().collect();
+            let tail = tail.trim();
+            if !marker.is_empty()
+                && marker
+                    .chars()
+                    .next()
+                    .is_some_and(|m| m.is_alphabetic() || m == '_')
+                && (tail.is_empty() || tail.starts_with('"') || (vim9 && tail.starts_with('#')))
+            {
+                heredoc = Some((marker, trim));
+                out.extend(&chars[i..after]);
+                break;
+            }
+        }
+        match c {
+            '"' => {
+                if !vim9 && !expect_expr && preceded_ws {
+                    break;
+                }
+                i = scan_vim_dq(&chars, i, &mut out, false);
+                expect_expr = false;
+            }
+            '\'' => {
+                // Range marks ('<,'>) are not strings.
+                let is_mark = matches!(prev_sig, None | Some(':' | ',' | '%' | '$'))
+                    && chars.get(i + 1).is_some_and(|n| !n.is_whitespace())
+                    && chars.get(i + 2) != Some(&'\'');
+                if expect_expr && !is_mark {
+                    i = scan_vim_sq(&chars, i, &mut out);
+                    expect_expr = false;
+                } else {
+                    out.push(c);
+                    i += 1;
+                    expect_expr = false;
+                }
+            }
+            '$' if chars.get(i + 1) == Some(&'"') && expect_expr => {
+                out.push('$');
+                i = scan_vim_dq(&chars, i + 1, &mut out, true);
+                expect_expr = false;
+            }
+            '@' => {
+                out.push(c);
+                i += 1;
+                if chars.get(i) == Some(&'=') {
+                    out.push('=');
+                    i += 1;
+                    expect_expr = true;
+                } else if let Some(&reg) = chars.get(i) {
+                    if !reg.is_whitespace() {
+                        out.push(reg);
+                        i += 1;
+                    }
+                    expect_expr = false;
+                }
+            }
+            '#' => {
+                if vim9 && preceded_ws && chars.get(i + 1) != Some(&'{') {
+                    break;
+                }
+                out.push(c);
+                i += 1;
+                // `==#`/`=~#`/`is#`: comparison modifier, an
+                // operand still follows.
+                expect_expr = !preceded_ws
+                    && (matches!(prev_sig, Some('=' | '!' | '<' | '>' | '~'))
+                        || matches!(prev_word.as_str(), "is" | "isnot"));
+            }
+            _ if c.is_alphabetic() || c == '_' => {
+                let start = i;
+                while i < chars.len()
+                    && (chars[i].is_alphanumeric()
+                        || chars[i] == '_'
+                        || (chars[i] == '#'
+                            && chars
+                                .get(i + 1)
+                                .is_some_and(|n| n.is_alphanumeric() || *n == '_')))
+                {
+                    i += 1;
+                }
+                prev_word = chars[start..i].iter().collect();
+                out.extend(&chars[start..i]);
+                expect_expr = matches!(
+                    prev_word.as_str(),
+                    "echo"
+                        | "echom"
+                        | "echomsg"
+                        | "echoerr"
+                        | "echon"
+                        | "return"
+                        | "throw"
+                        | "execute"
+                        | "exec"
+                        | "if"
+                        | "elseif"
+                        | "while"
+                        | "in"
+                        | "is"
+                        | "isnot"
+                        | "import"
+                );
+            }
+            _ if c.is_ascii_digit() => {
+                while i < chars.len() && chars[i].is_ascii_digit() {
+                    out.push(chars[i]);
+                    i += 1;
+                }
+                if chars.get(i) == Some(&'.')
+                    && chars.get(i + 1).is_some_and(|n| n.is_ascii_digit())
+                {
+                    out.push('.');
+                    i += 1;
+                    while i < chars.len() && chars[i].is_ascii_digit() {
+                        out.push(chars[i]);
+                        i += 1;
+                    }
+                }
+                expect_expr = false;
+            }
+            '&' | '|' if chars.get(i + 1) == Some(&c) => {
+                out.push(c);
+                out.push(c);
+                i += 2;
+                expect_expr = true;
+            }
+            '\\' => {
+                // Continuation marker or escaped char in a value:
+                // expression expectation is unchanged.
+                out.push(c);
+                i += 1;
+            }
+            _ => {
+                out.push(c);
+                i += 1;
+                expect_expr = matches!(
+                    c,
+                    '=' | '<'
+                        | '>'
+                        | '!'
+                        | '~'
+                        | '+'
+                        | '-'
+                        | '*'
+                        | '/'
+                        | '%'
+                        | '^'
+                        | '?'
+                        | ':'
+                        | '.'
+                        | ','
+                        | '('
+                        | '['
+                        | '{'
+                );
+            }
+        }
+    }
+    (
+        out.iter().collect::<String>().trim_end().to_string(),
+        heredoc,
+    )
+}
+
 /// Strip a trailing `--` comment from an Ada line, keeping `--`
 /// inside string literals (`""` is an escaped quote; backslashes
 /// are literal) and character literals (`'-'`, `'''`). A tick
@@ -4237,6 +4664,20 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     // inside strings/char literals/extended identifiers kept.
     let vhdl_lang = matches!(lang_lower.as_str(), "vhdl" | "vhd" | "vhdl2008");
     let mut vhdl_block = false;
+    // Vimscript: legacy `"` comments (Vim9 `#` after a
+    // `vim9script` header or `--lang vim9`), strings kept,
+    // mapping/substitute lines verbatim, heredoc bodies raw.
+    let vim_lang = matches!(
+        lang_lower.as_str(),
+        "vim" | "vimscript" | "viml" | "nvim" | "neovim" | "vim9" | "vim9script"
+    );
+    let vim9 = matches!(lang_lower.as_str(), "vim9" | "vim9script")
+        || code
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .is_some_and(|l| l == "vim9script" || l.starts_with("vim9script "));
+    let mut vim_heredoc: Option<(String, bool)> = None;
     let mut ps_block = false;
     let mut ps_here: Option<char> = None;
     // Perl: POD blocks (`=head1` ... `=cut`) are documentation,
@@ -4427,6 +4868,30 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 continue;
             }
             let stripped = strip_vhdl_comments(line, &mut vhdl_block);
+            if stripped.trim().is_empty() {
+                continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if vim_lang {
+            if let Some((marker, trim)) = vim_heredoc.clone() {
+                out_lines.push(raw.to_string());
+                let closes = if trim {
+                    raw.trim() == marker
+                } else {
+                    line == marker
+                };
+                if closes {
+                    vim_heredoc = None;
+                }
+                continue;
+            }
+            if line.trim().is_empty() {
+                continue;
+            }
+            let (stripped, heredoc) = strip_vim_comments(line, vim9);
+            vim_heredoc = heredoc;
             if stripped.trim().is_empty() {
                 continue;
             }
@@ -8318,6 +8783,28 @@ mod tests {
         assert_eq!(
             minify_code(vhdl, "vhdl"),
             "signal a : bit;\nsignal s : string := \"keep -- /* this \"\" ok\";\nsignal c : character := '-';\nsignal \\my -- name\\ : bit;\nwait until clk'event;\nsignal b : bit; signal d : bit;\nsignal e : bit; signal f : bit;\n"
+        );
+    }
+
+    #[test]
+    fn minify_vim_comments_keep_strings_mappings_and_heredocs() {
+        // Vimscript was an unknown language, so `"` comments were
+        // kept whole. A quote is a string only where an expression
+        // is expected (`echo "hi"`, after `=`/`.`/`==#`), a comment
+        // after a complete command/value; mapping and substitute
+        // lines are literal, `@"` is a register, heredoc bodies
+        // (including blank lines) are content.
+        let vim = "\" header\nset number \" show numbers\necho \"hi there\" \" tail\nlet g:x = \"a\" . 'b''c' \" tail\nif g:x ==# 'a \" b' \" tail\nlet g:reg = @\" \" tail\nnnoremap <leader>y \"+y\ninoremap \" \"\"<Left>\n'<,'>s/foo\"bar/baz/g\nlet g:list = [\n      \\ \"one\",\n      \\ 'two',\n      \\ ]\nlet g:text =<< trim END\n  keep \" this\n\n  END\nlua << LUAEOF\nprint(\"keep\") -- raw\nLUAEOF\n";
+        assert_eq!(
+            minify_code(vim, "vim"),
+            "set number\necho \"hi there\"\nlet g:x = \"a\" . 'b''c'\nif g:x ==# 'a \" b'\nlet g:reg = @\"\nnnoremap <leader>y \"+y\ninoremap \" \"\"<Left>\n'<,'>s/foo\"bar/baz/g\nlet g:list = [\n      \\ \"one\",\n      \\ 'two',\n      \\ ]\nlet g:text =<< trim END\n  keep \" this\n\n  END\nlua << LUAEOF\nprint(\"keep\") -- raw\nLUAEOF\n"
+        );
+        // Vim9: `#` comments, `$"..."` interpolation holes are
+        // code, glued `#ffffff` is a color, not a comment.
+        let vim9 = "vim9script\n# header\nvar x = \"keep # this\" # tail\nvar y = $\"val {x .. \"inner #\"} end\" # tail\nhi Normal guifg=#ffffff # tail\n";
+        assert_eq!(
+            minify_code(vim9, "vim"),
+            "vim9script\nvar x = \"keep # this\"\nvar y = $\"val {x .. \"inner #\"} end\"\nhi Normal guifg=#ffffff\n"
         );
     }
 
