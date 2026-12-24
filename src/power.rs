@@ -4062,6 +4062,104 @@ fn strip_cobol_comments(line: &str, in_pseudo: &mut bool) -> String {
     line.to_string()
 }
 
+/// Skip an ABAP `'...'` character literal or `` `...` `` string
+/// literal starting at `i` (doubled quote is an escaped quote).
+/// Returns the index just past the closing quote, or the line
+/// length when unterminated (the rest of the line is content).
+fn abap_quoted_end(chars: &[char], mut i: usize) -> usize {
+    let quote = chars[i];
+    i += 1;
+    while i < chars.len() {
+        if chars[i] == quote {
+            if chars.get(i + 1) == Some(&quote) {
+                i += 2;
+            } else {
+                return i + 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    i
+}
+
+/// Scan an ABAP string template `|...|` starting at `i`.
+/// `\{`, `\}`, `\|` and `\\` are escapes; `{ ... }` holes are
+/// code and may hold literals and nested templates. Returns
+/// the index just past the closing `|`, or `None` when the
+/// template continues on a later line, with the hole depth
+/// reached so the caller can carry it across lines.
+fn abap_template_scan(chars: &[char], mut i: usize, hole: &mut usize) -> Option<usize> {
+    // i points just past the opening `|` (or at line start when
+    // resuming a template from a previous line).
+    while i < chars.len() {
+        match chars[i] {
+            '\\' if *hole == 0 => i += 2,
+            '{' => {
+                *hole += 1;
+                i += 1;
+            }
+            '}' if *hole > 0 => {
+                *hole -= 1;
+                i += 1;
+            }
+            '|' if *hole == 0 => return Some(i + 1),
+            '\'' | '`' if *hole > 0 => i = abap_quoted_end(chars, i),
+            '|' if *hole > 0 => {
+                let mut nested = 0usize;
+                i = abap_template_scan(chars, i + 1, &mut nested)?;
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Strip ABAP comments from one line: a `*` in column 1 makes
+/// the whole line a comment (an indented `*` is multiplication
+/// and stays), and `"` starts a comment anywhere else. Markers
+/// inside `'...'` character literals, `` `...` `` string
+/// literals and `|...|` string templates (which may span
+/// lines; `in_template` carries the hole depth, body verbatim)
+/// are content. `##pragma` pseudo-comments are compiler hints,
+/// not comments, and stay.
+fn strip_abap_comments(line: &str, in_template: &mut Option<usize>) -> String {
+    if in_template.is_none() && line.starts_with('*') {
+        return String::new();
+    }
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0;
+    if let Some(hole) = in_template.as_mut() {
+        match abap_template_scan(&chars, 0, hole) {
+            Some(end) => {
+                *in_template = None;
+                i = end;
+            }
+            None => return line.to_string(),
+        }
+    }
+    while i < chars.len() {
+        match chars[i] {
+            '\'' | '`' => i = abap_quoted_end(&chars, i),
+            '|' => {
+                let mut hole = 0usize;
+                match abap_template_scan(&chars, i + 1, &mut hole) {
+                    Some(end) => i = end,
+                    None => {
+                        *in_template = Some(hole);
+                        return line.to_string();
+                    }
+                }
+            }
+            '"' => {
+                return chars[..i].iter().collect::<String>().trim_end().to_string();
+            }
+            _ => i += 1,
+        }
+    }
+    line.to_string()
+}
+
 /// Strip `;` line comments and nested `#| ... |#` block comments
 /// from a Lisp-family line (Common Lisp / Emacs Lisp / Scheme /
 /// Racket / Clojure), keeping `;` inside strings (which may span
@@ -4750,6 +4848,10 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     // markers inside literals and ==pseudo-text== are content.
     let cobol_lang = matches!(lang_lower.as_str(), "cobol" | "cbl" | "cob" | "cpy");
     let mut cobol_pseudo = false;
+    // ABAP: column-1 `*` lines and `"` comments; markers inside
+    // literals and |...| string templates are content.
+    let abap_lang = lang_lower == "abap";
+    let mut abap_template: Option<usize> = None;
     let mut ps_block = false;
     let mut ps_here: Option<char> = None;
     // Perl: POD blocks (`=head1` ... `=cut`) are documentation,
@@ -4953,6 +5055,18 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             let was_pseudo = cobol_pseudo;
             let stripped = strip_cobol_comments(line, &mut cobol_pseudo);
             if stripped.trim().is_empty() && !was_pseudo {
+                continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if abap_lang {
+            if line.trim().is_empty() && abap_template.is_none() {
+                continue;
+            }
+            let was_template = abap_template.is_some();
+            let stripped = strip_abap_comments(line, &mut abap_template);
+            if stripped.trim().is_empty() && !was_template {
                 continue;
             }
             out_lines.push(stripped);
@@ -8901,6 +9015,19 @@ mod tests {
         assert_eq!(
             minify_code(cobol, "cobol"),
             ">>SOURCE FORMAT FREE\n       IDENTIFICATION DIVISION.\n       PROGRAM-ID. DEMO.\n       DATA DIVISION.\n       01 MSG PIC X(20) VALUE \"keep *> this \"\" ok\".\n       01 HEXV PIC X(4) VALUE X\"2A3E\".\n       01 Q PIC X(9) VALUE 'it''s *> x'.\n       PROCEDURE DIVISION.\n           COPY REPLACING ==OLD *> TEXT== BY ==NEW==.\n           DISPLAY MSG.\n           STOP RUN.\n"
+        );
+    }
+
+    #[test]
+    fn minify_abap_star_and_quote_comments_keep_literals() {
+        // ABAP was an unknown language, so column-1 `*` lines
+        // and `"` comments were kept whole. Markers in literals
+        // and multi-line string templates are content; an
+        // indented `*` is multiplication, `##pragmas` stay.
+        let abap = "*&---------------------------------------------------------------------*\n*& Report ZDEMO\nREPORT zdemo. \" header\nDATA(lv_msg) = 'keep \" this'. \" tail\nDATA(lv_str) = `keep \" that`. \" tail\nDATA(lv_tpl) = |val \" { 'x \" y' } end|. \" tail\nDATA(lv_total) = lv_a\n  * lv_b. \" multiply\nDATA lv_x TYPE i. ##NEEDED\nDATA(lv_multi) = |first \" line\n\n  second { lv_x } line|. \" tail\nWRITE lv_msg. \"! doc comment\n";
+        assert_eq!(
+            minify_code(abap, "abap"),
+            "REPORT zdemo.\nDATA(lv_msg) = 'keep \" this'.\nDATA(lv_str) = `keep \" that`.\nDATA(lv_tpl) = |val \" { 'x \" y' } end|.\nDATA(lv_total) = lv_a\n  * lv_b.\nDATA lv_x TYPE i. ##NEEDED\nDATA(lv_multi) = |first \" line\n\n  second { lv_x } line|.\nWRITE lv_msg.\n"
         );
     }
 
