@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- `clsaver code` now keeps shell heredoc bodies (`<<EOF`, `<<-'EOF'`, several queued on one line) verbatim: previously a `#` inside one truncated the line and blank lines were dropped, corrupting the string. Herestrings (`<<<`), quoted `<<` and arithmetic shifts start no heredoc, and real comments outside the body are still stripped.
 - `clsaver code` now keeps plain (non-interpolated) F# `"..."` strings that span lines verbatim: previously the lines after the opener were minified as code, so blank lines were dropped, space runs collapsed and a `(* ... *)` line inside the string was removed, corrupting it. Real comments after the closing quote are still stripped.
 - `clsaver code` now tracks interpolation holes that span lines inside regular C#/F# `$"..."` strings (C# 11) as code across lines: a nested string inside such a hole no longer closes the outer string early, so the line is kept whole instead of being truncated at a `//` after the hole and losing the closing quote.
 - `clsaver code` now tracks interpolation holes that span lines inside C#/F# verbatim (`$@"..."`), raw (`$"""..."""`/`$$"""..."""`) and F# triple-quoted (`$"""..."""`) bodies as code across lines: a nested string closing on a later line inside such a hole no longer closes the outer body early, so the line is kept whole instead of being truncated at a `//` in the body and desyncing the lines after it.

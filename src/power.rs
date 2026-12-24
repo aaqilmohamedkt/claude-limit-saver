@@ -1154,6 +1154,90 @@ fn php_heredoc_label(bytes: &[char], i: usize) -> Option<String> {
     )
 }
 
+/// Shell heredoc openers on one line: `<<LABEL`, `<<-LABEL`,
+/// `<<'LABEL'`, `<<"LABEL"` or `<<\LABEL` (several may queue on
+/// one line; bodies follow in order). Returns (label, strip_tabs)
+/// per opener. `<<<` herestrings, `<<` inside quotes/comments and
+/// `<<` shifts inside `((...))` arithmetic are not heredocs.
+fn shell_heredoc_labels(line: &str) -> Vec<(String, bool)> {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = Vec::new();
+    let mut quote: Option<char> = None;
+    let mut arith = 0usize;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if let Some(q) = quote {
+            if c == '\\' && q == '"' {
+                i += 2;
+                continue;
+            }
+            if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            '\\' => i += 2,
+            '\'' | '"' => {
+                quote = Some(c);
+                i += 1;
+            }
+            '#' if i == 0 || chars[i - 1].is_whitespace() => break,
+            '(' if chars.get(i + 1) == Some(&'(') => {
+                arith += 1;
+                i += 2;
+            }
+            ')' if arith > 0 && chars.get(i + 1) == Some(&')') => {
+                arith -= 1;
+                i += 2;
+            }
+            '<' if arith == 0 && chars.get(i + 1) == Some(&'<') => {
+                if chars.get(i + 2) == Some(&'<') {
+                    i += 3; // herestring, no body follows
+                    continue;
+                }
+                let mut j = i + 2;
+                let strip_tabs = chars.get(j) == Some(&'-');
+                if strip_tabs {
+                    j += 1;
+                }
+                while matches!(chars.get(j), Some(' ') | Some('\t')) {
+                    j += 1;
+                }
+                let label_quote = match chars.get(j) {
+                    Some(q @ ('\'' | '"')) => {
+                        j += 1;
+                        Some(*q)
+                    }
+                    Some('\\') => {
+                        j += 1;
+                        None
+                    }
+                    _ => None,
+                };
+                let start = j;
+                if matches!(chars.get(j), Some(c) if c.is_ascii_alphabetic() || *c == '_') {
+                    j += 1;
+                    while matches!(chars.get(j), Some(c) if c.is_ascii_alphanumeric() || *c == '_')
+                    {
+                        j += 1;
+                    }
+                    if label_quote.is_none() || chars.get(j) == label_quote.as_ref() {
+                        out.push((chars[start..j].iter().collect(), strip_tabs));
+                        i = j + usize::from(label_quote.is_some());
+                        continue;
+                    }
+                }
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    out
+}
+
 /// A C# string opener at `i`: verbatim `@"..."`, interpolated
 /// verbatim `$@"..."`/`@$"...` (F# shares both), raw
 /// `"""..."""` (3+ quotes, optional `$` prefix), or interpolated
@@ -1830,7 +1914,10 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     let mut pending_raw_text: Option<&'static str> = None;
     let mut in_tag = false;
     let mut markup_quote: Option<char> = None;
-    let mut in_heredoc: Option<String> = None;
+    // Queued heredocs: (label, shell strip-tabs flag); None is PHP,
+    // whose closing label may be indented and followed by `;`/`)`.
+    let mut in_heredoc: Vec<(String, Option<bool>)> = Vec::new();
+    let shell_lang = matches!(lang_lower.as_str(), "sh" | "bash" | "zsh" | "shell");
     // Lua long bracket state: (is_comment, `=` level). Long strings
     // [[...]] are content; long comments --[[...]] are dropped.
     let mut in_lua_long: Option<(bool, usize)> = None;
@@ -1868,19 +1955,34 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     let mut in_raw: Option<usize> = None;
     for raw in code.lines() {
         let line = raw.trim_end();
-        if let Some(label) = &in_heredoc {
+        if let Some((label, shell)) = in_heredoc.first().cloned() {
             // Heredoc body is string content: keep every line
             // verbatim (blank lines, trailing space, `//`, `#`)
-            // until the closing label line.
-            let trimmed = raw.trim_start();
-            let closes = trimmed.starts_with(label.as_str())
-                && !matches!(
-                    trimmed[label.len()..].chars().next(),
-                    Some(c) if c.is_ascii_alphanumeric() || c == '_'
-                );
+            // until the closing label line. A shell delimiter must
+            // be alone on its line (leading tabs only with `<<-`);
+            // PHP allows indentation and a trailing `;`/`)`.
+            let closes = match shell {
+                Some(strip_tabs) => {
+                    let body = raw.trim_end_matches('\r');
+                    let body = if strip_tabs {
+                        body.trim_start_matches('\t')
+                    } else {
+                        body
+                    };
+                    body == label
+                }
+                None => {
+                    let trimmed = raw.trim_start();
+                    trimmed.starts_with(label.as_str())
+                        && !matches!(
+                            trimmed[label.len()..].chars().next(),
+                            Some(c) if c.is_ascii_alphanumeric() || c == '_'
+                        )
+                }
+            };
             if closes {
                 out_lines.push(line.to_string());
-                in_heredoc = None;
+                in_heredoc.remove(0);
             } else {
                 out_lines.push(raw.to_string());
             }
@@ -1907,6 +2009,12 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             };
             if stripped.trim().is_empty() && !was_in_triple {
                 continue;
+            }
+            if shell_lang {
+                // Bodies start on the next line, in opener order.
+                for (label, strip_tabs) in shell_heredoc_labels(&stripped) {
+                    in_heredoc.push((label, Some(strip_tabs)));
+                }
             }
             out_lines.push(stripped);
             continue;
@@ -2801,7 +2909,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                     // Opener ends the line; the body starts next
                     // line and is kept verbatim until the label.
                     s.extend(&bytes[i..]);
-                    in_heredoc = Some(label);
+                    in_heredoc.push((label, None));
                     break;
                 }
                 if c == '#' && next != Some('[') {
@@ -5257,6 +5365,20 @@ mod tests {
         assert_eq!(
             minify_code(php, "php"),
             "<?php\n$x = 1;\n#[Route(\"/a#b\")] function f() {}\n$s = \"# not comment\";\n$t = <<<EOT\nhello // not comment\n\n  spaced   out # keep\nEOT;\n$u = <<<'NOW'\nraw $x // keep\nNOW;\n$q = $a / $b / $c;\necho $x;\n"
+        );
+    }
+
+    #[test]
+    fn minify_shell_heredoc_bodies_verbatim() {
+        // Shell heredoc bodies were minified as code: a `#` inside
+        // one truncated the line and blank lines were dropped,
+        // corrupting the string. Quoted/`<<-` delimiters and two
+        // heredocs queued on one line work; herestrings, quoted
+        // `<<` and arithmetic shifts start no heredoc.
+        let sh = "#!/bin/bash\n# header\ncat <<EOF # real comment\nhello   world # not comment\n\nEOF\ncat <<-'SQL'\n\tselect '#x';\n\tSQL\ncat <<A; cat <<B\nbody # a\nA\nbody # b\nB\ngrep x <<< \"$y # keep\" # tail\necho \"<<EOF\" # tail\nn=$((x << y)) # tail\necho done # tail\n";
+        assert_eq!(
+            minify_code(sh, "bash"),
+            "#!/bin/bash\ncat <<EOF\nhello   world # not comment\n\nEOF\ncat <<-'SQL'\n\tselect '#x';\n\tSQL\ncat <<A; cat <<B\nbody # a\nA\nbody # b\nB\ngrep x <<< \"$y # keep\"\necho \"<<EOF\"\nn=$((x << y))\necho done\n"
         );
     }
 

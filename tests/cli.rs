@@ -767,6 +767,25 @@ fn code_strips_php_hash_comments_keeps_heredoc() {
 }
 
 #[test]
+fn code_keeps_shell_heredoc_body_verbatim() {
+    // .sh infers shell: heredoc bodies stay verbatim, real
+    // comments outside them go.
+    let path = std::env::temp_dir().join("clsaver-heredoc-test.sh");
+    std::fs::write(
+        &path,
+        "#!/bin/sh\ncat <<EOF # tail\nkeep # this\n\n  and   this\nEOF\necho done # tail\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "#!/bin/sh\ncat <<EOF\nkeep # this\n\n  and   this\nEOF\necho done\n"
+    );
+}
+
+#[test]
 fn code_strips_html_comments_keeps_urls_and_pre() {
     // .html infers html: <!-- --> comments go, unquoted
     // href=http://... and <pre> bodies stay verbatim.
