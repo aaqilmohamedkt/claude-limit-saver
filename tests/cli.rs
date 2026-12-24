@@ -1441,6 +1441,25 @@ fn code_matlab_percent_comments() {
 }
 
 #[test]
+fn code_vhdl_comments_inferred_from_extension() {
+    // .vhd infers VHDL: -- and /* */ comments dropped, markers
+    // in strings kept.
+    let path = std::env::temp_dir().join("clsaver-vhdl-test.vhd");
+    std::fs::write(
+        &path,
+        "-- comment\nsignal a : bit; -- tail\nsignal s : string := \"keep -- this\";\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "signal a : bit;\nsignal s : string := \"keep -- this\";\n"
+    );
+}
+
+#[test]
 fn code_tex_percent_comments_inferred_from_extension() {
     // .tex infers LaTeX: % comments dropped, \% kept, blank
     // line (paragraph break) preserved.

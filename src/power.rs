@@ -3428,6 +3428,103 @@ fn cs_hole_scan(chars: &[char], start: usize, stack: &mut Vec<CsHoleFrame>) -> u
 /// after an identifier or `)` is an attribute/qualified
 /// expression (`X'Length`, `T'(...)`), never a char literal, so
 /// a comment after one is still stripped. Anything unterminated
+/// Strip VHDL `--` line comments and `/* ... */` block comments
+/// (VHDL-2008; `in_block` carries multi-line state), keeping
+/// markers inside `"..."` strings (`""` is an escaped quote),
+/// character literals and extended identifiers
+/// (`\my -- name\`). A `'` after a name is an attribute tick
+/// (`clk'event`), not a char literal, so a trailing comment
+/// after it is still stripped. Removing a block must not glue
+/// tokens together. Anything unterminated keeps the rest.
+fn strip_vhdl_comments(line: &str, in_block: &mut bool) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<char> = Vec::new();
+    let mut i = 0;
+    let mut skip_spaces = false;
+    while i < chars.len() {
+        if *in_block {
+            if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                *in_block = false;
+                i += 2;
+                if out.iter().all(|c| c.is_whitespace())
+                    || out.last().is_some_and(|c| c.is_whitespace())
+                {
+                    skip_spaces = true;
+                } else if out.last().is_some_and(|c| !c.is_whitespace())
+                    && chars.get(i).is_some_and(|c| !c.is_whitespace())
+                {
+                    out.push(' ');
+                }
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if skip_spaces {
+            if chars[i].is_whitespace() {
+                i += 1;
+                continue;
+            }
+            skip_spaces = false;
+        }
+        match chars[i] {
+            '-' if chars.get(i + 1) == Some(&'-') => break,
+            '/' if chars.get(i + 1) == Some(&'*') => {
+                *in_block = true;
+                i += 2;
+            }
+            '"' => {
+                out.push('"');
+                i += 1;
+                while i < chars.len() {
+                    out.push(chars[i]);
+                    if chars[i] == '"' {
+                        if chars.get(i + 1) == Some(&'"') {
+                            out.push('"');
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            '\\' => {
+                out.push('\\');
+                i += 1;
+                while i < chars.len() {
+                    out.push(chars[i]);
+                    i += 1;
+                    if chars[i - 1] == '\\' {
+                        break;
+                    }
+                }
+            }
+            '\'' => {
+                let prev_is_name = out
+                    .iter()
+                    .rev()
+                    .find(|c| !c.is_whitespace())
+                    .is_some_and(|c| c.is_alphanumeric() || *c == '_' || *c == ')' || *c == ']');
+                if !prev_is_name && i + 2 < chars.len() && chars[i + 2] == '\'' {
+                    out.extend(&chars[i..i + 3]);
+                    i += 3;
+                } else {
+                    out.push('\'');
+                    i += 1;
+                }
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out.iter().collect::<String>().trim_end().to_string()
+}
+
 /// keeps the rest of the line.
 fn strip_ada_comments(line: &str) -> String {
     let chars: Vec<char> = line.chars().collect();
@@ -4136,6 +4233,10 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     let mut tex_verbatim: Option<String> = None;
     let mut tex_comment_env = false;
     let mut tex_pending_blank = false;
+    // VHDL: `--` line and `/* ... */` block comments; markers
+    // inside strings/char literals/extended identifiers kept.
+    let vhdl_lang = matches!(lang_lower.as_str(), "vhdl" | "vhd" | "vhdl2008");
+    let mut vhdl_block = false;
     let mut ps_block = false;
     let mut ps_here: Option<char> = None;
     // Perl: POD blocks (`=head1` ... `=cut`) are documentation,
@@ -4315,6 +4416,17 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 continue;
             }
             let stripped = strip_ada_comments(line);
+            if stripped.trim().is_empty() {
+                continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if vhdl_lang {
+            if line.trim().is_empty() && !vhdl_block {
+                continue;
+            }
+            let stripped = strip_vhdl_comments(line, &mut vhdl_block);
             if stripped.trim().is_empty() {
                 continue;
             }
@@ -8193,6 +8305,19 @@ mod tests {
         assert_eq!(
             minify_code(tex, "latex"),
             "Hello 50\\% off\n\\\\\nText \\verb|a%b| and \\url{http://x/50%20} end\n\nNew para.\n\\begin{verbatim}\nkeep % this\n\n  spaces\n\\end{verbatim}\nAfter.\n"
+        );
+    }
+
+    #[test]
+    fn minify_vhdl_dash_and_block_comments_keep_strings() {
+        // VHDL was an unknown language, so `--`/`/* */` comments
+        // were kept whole. Markers in strings, char literals and
+        // extended identifiers are content; `clk'event` is an
+        // attribute tick, not a char literal.
+        let vhdl = "-- header\nsignal a : bit; -- tail\nsignal s : string := \"keep -- /* this \"\" ok\"; -- tail\nsignal c : character := '-'; -- tail\nsignal \\my -- name\\ : bit;\nwait until clk'event; -- tail\n/* block\n   still */ signal b : bit; /* inline */ signal d : bit;\nsignal e : bit;/*x*/signal f : bit;\n";
+        assert_eq!(
+            minify_code(vhdl, "vhdl"),
+            "signal a : bit;\nsignal s : string := \"keep -- /* this \"\" ok\";\nsignal c : character := '-';\nsignal \\my -- name\\ : bit;\nwait until clk'event;\nsignal b : bit; signal d : bit;\nsignal e : bit; signal f : bit;\n"
         );
     }
 
