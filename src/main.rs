@@ -475,6 +475,7 @@ fn lang_of(args: &[String], text: &str) -> String {
             "st" | "gst" => Some("smalltalk"),
             "fth" | "4th" | "forth" | "frt" => Some("forth"),
             "apl" | "dyalog" => Some("apl"),
+            "ijs" | "ijt" => Some("j"),
             "sas" => Some("sas"),
             "do" | "ado" | "mata" => Some("stata"),
             "jl" => Some("julia"),

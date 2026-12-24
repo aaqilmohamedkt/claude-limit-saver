@@ -1585,6 +1585,25 @@ fn code_tex_percent_comments_inferred_from_extension() {
 }
 
 #[test]
+fn code_j_comments_inferred_from_extension() {
+    // .ijs infers J: NB. comments dropped, markers in
+    // strings and noun bodies kept.
+    let path = std::env::temp_dir().join("clsaver-j-test.ijs");
+    std::fs::write(
+        &path,
+        "NB. comment\nx =: 1 NB. tail\ns =: 'keep NB. this' NB. tail\nnote =: 0 : 0\nkeep NB. this\n)\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "x =: 1\ns =: 'keep NB. this'\nnote =: 0 : 0\nkeep NB. this\n)\n"
+    );
+}
+
+#[test]
 fn code_apl_comments_inferred_from_extension() {
     // .apl infers APL: `⍝` comments dropped, markers in
     // '...' character vectors kept.

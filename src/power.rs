@@ -4273,6 +4273,62 @@ fn strip_apl_comments(line: &str) -> String {
     out.iter().collect::<String>().trim_end().to_string()
 }
 
+/// Strip a J `NB.` line comment, keeping `NB.` inside `'...'`
+/// character strings (`''` is an escaped quote). `NB.` only
+/// starts a comment at a word boundary, so a name like `aNB`
+/// (or `NBx`) is kept. An unterminated string keeps the rest
+/// of the line.
+fn strip_j_comments(line: &str) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<char> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == 'N'
+            && chars.get(i + 1) == Some(&'B')
+            && chars.get(i + 2) == Some(&'.')
+            && out
+                .last()
+                .is_none_or(|c| !(c.is_alphanumeric() || *c == '_'))
+        {
+            break;
+        }
+        if chars[i] == '\'' {
+            out.push(chars[i]);
+            i += 1;
+            while i < chars.len() {
+                out.push(chars[i]);
+                i += 1;
+                if chars[i - 1] == '\'' {
+                    if chars.get(i) == Some(&'\'') {
+                        out.push('\'');
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out.iter().collect::<String>().trim_end().to_string()
+}
+
+/// True when a stripped J line opens a literal noun body whose
+/// lines are content until a lone `)`: `0 : 0`, `noun define`,
+/// `Note '...'` and friends. Verb/adverb/conjunction bodies
+/// (`3 : 0` etc.) are code, so they are not literal.
+fn j_opens_noun_body(stripped: &str) -> bool {
+    let t = stripped.trim();
+    let squashed: String = t.chars().filter(|c| !c.is_whitespace()).collect();
+    squashed.ends_with("0:0")
+        || t.ends_with("noun define")
+        || t == "Note"
+        || t.starts_with("Note ")
+        || t.starts_with("Note'")
+}
+
 /// SAS scanning state carried across lines.
 #[derive(Default)]
 struct SasState {
@@ -5423,6 +5479,11 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     let mut forth_comment = false;
     // APL: `⍝` line comments; markers in '...' vectors are content.
     let apl_lang = matches!(lang_lower.as_str(), "apl" | "dyalog");
+    // J: `NB.` line comments; markers in '...' strings are
+    // content and literal noun bodies (`0 : 0`, `{{)n`) are raw.
+    let j_lang = matches!(lang_lower.as_str(), "j" | "jsoftware" | "ijs");
+    let mut j_noun_body = false;
+    let mut j_brace_noun = false;
     // SAS: `* ... ;` / `%* ... ;` statement and `/* ... */`
     // block comments; markers in strings and DATALINES data
     // are content, `*` elsewhere is multiplication.
@@ -5688,6 +5749,38 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             let stripped = strip_apl_comments(line);
             if stripped.trim().is_empty() {
                 continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if j_lang {
+            if j_noun_body {
+                // Literal noun body: content verbatim, blank
+                // lines included, until a lone `)`.
+                out_lines.push(raw.to_string());
+                if line.trim() == ")" {
+                    j_noun_body = false;
+                }
+                continue;
+            }
+            if j_brace_noun {
+                out_lines.push(raw.to_string());
+                if line.trim_start().starts_with("}}") {
+                    j_brace_noun = false;
+                }
+                continue;
+            }
+            if line.trim().is_empty() {
+                continue;
+            }
+            let stripped = strip_j_comments(line);
+            if stripped.trim().is_empty() {
+                continue;
+            }
+            if stripped.contains("{{)n") {
+                j_brace_noun = true;
+            } else if j_opens_noun_body(&stripped) {
+                j_noun_body = true;
             }
             out_lines.push(stripped);
             continue;
@@ -9744,6 +9837,19 @@ mod tests {
         assert_eq!(
             minify_code(apl, "apl"),
             "avg←{(+/⍵)÷≢⍵}\ns←'keep ⍝ this'\nt←'it''s ⍝ ok'\nx←1\n"
+        );
+    }
+
+    #[test]
+    fn minify_j_nb_comments_keep_strings_and_noun_bodies() {
+        // J was an unknown language, so `NB.` comments were
+        // kept. Markers in strings are content, names like
+        // `aNB`/`NBx` are not comments, and literal noun
+        // bodies (`0 : 0`, `{{)n`) stay verbatim.
+        let j = "NB. header\nx =: 1 NB. tail\ns =: 'keep NB. this' NB. tail\nt =: 'it''s NB. here'\naNB =: NBx + 2 NB. tail\nnote =: 0 : 0\nkeep NB. this\n\nand this\n)\ny =: 3 : 0\ny + 1 NB. tail\n)\nz =: {{)n\nkeep NB. too\n}}\nw =: 4 NB. tail\n";
+        assert_eq!(
+            minify_code(j, "j"),
+            "x =: 1\ns =: 'keep NB. this'\nt =: 'it''s NB. here'\naNB =: NBx + 2\nnote =: 0 : 0\nkeep NB. this\n\nand this\n)\ny =: 3 : 0\ny + 1\n)\nz =: {{)n\nkeep NB. too\n}}\nw =: 4\n"
         );
     }
 
