@@ -4723,6 +4723,88 @@ fn strip_algol_comments(line: &str, algol68: bool, state: &mut Option<AlgolComme
     out.iter().collect::<String>().trim_end().to_string()
 }
 
+/// Strip Modula-2/Oberon comments: `(* ... *)` blocks nest
+/// (unlike Pascal, where the first `*)` closes), markers
+/// inside `'...'`/`"..."` strings are content (either quote
+/// may appear inside the other; there are no escapes, so a
+/// string ends at its own quote), and ISO Modula-2 pragmas
+/// `<* ... *>` are compiler input, kept verbatim. Removing
+/// a comment does not glue tokens together. `depth` carries
+/// an open block across lines.
+fn strip_wirth_comments(line: &str, depth: &mut usize) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<char> = Vec::new();
+    let mut i = 0;
+    let mut skip_spaces = false;
+    while i < chars.len() {
+        if *depth > 0 {
+            if chars[i] == '(' && chars.get(i + 1) == Some(&'*') {
+                *depth += 1;
+                i += 2;
+            } else if chars[i] == '*' && chars.get(i + 1) == Some(&')') {
+                *depth -= 1;
+                i += 2;
+                if *depth == 0 {
+                    if out.last().is_none_or(|c| c.is_whitespace()) {
+                        skip_spaces = true;
+                    } else if out.last().is_some_and(|c| !c.is_whitespace())
+                        && chars.get(i).is_some_and(|c| !c.is_whitespace())
+                    {
+                        out.push(' ');
+                    }
+                }
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if skip_spaces {
+            if chars[i].is_whitespace() {
+                i += 1;
+                continue;
+            }
+            skip_spaces = false;
+        }
+        if chars[i] == '<' && chars.get(i + 1) == Some(&'*') {
+            // Pragma: keep through `*>` verbatim.
+            while i < chars.len() {
+                let closes = chars[i] == '*' && chars.get(i + 1) == Some(&'>');
+                out.push(chars[i]);
+                i += 1;
+                if closes {
+                    out.push('>');
+                    i += 1;
+                    break;
+                }
+            }
+            continue;
+        }
+        match chars[i] {
+            '(' if chars.get(i + 1) == Some(&'*') => {
+                *depth = 1;
+                i += 2;
+            }
+            '\'' | '"' => {
+                let quote = chars[i];
+                out.push(quote);
+                i += 1;
+                while i < chars.len() {
+                    out.push(chars[i]);
+                    i += 1;
+                    if chars[i - 1] == quote {
+                        break;
+                    }
+                }
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out.iter().collect::<String>().trim_end().to_string()
+}
+
 /// Strip an AWK `#` line comment. Markers inside `"..."`
 /// strings (backslash escapes) and `/.../` regex literals
 /// are content; a `/` after a value is division (`a / b`,
@@ -6088,6 +6170,14 @@ pub fn minify_code(code: &str, lang: &str) -> String {
         _ => None,
     };
     let mut algol_comment: Option<AlgolComment> = None;
+    // Modula-2/Oberon: nested `(* ... *)` comments only
+    // (no `//`, `{ }` is a set constructor); `<* ... *>`
+    // pragmas are kept, markers in strings are content.
+    let wirth_lang = matches!(
+        lang_lower.as_str(),
+        "modula" | "modula2" | "modula-2" | "oberon" | "oberon2" | "oberon-2" | "componentpascal"
+    );
+    let mut wirth_depth = 0usize;
     let mut q_block = false;
     // SAS: `* ... ;` / `%* ... ;` statement and `/* ... */`
     // block comments; markers in strings and DATALINES data
@@ -6472,6 +6562,17 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 continue;
             }
             let stripped = strip_algol_comments(line, algol68, &mut algol_comment);
+            if stripped.trim().is_empty() {
+                continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if wirth_lang {
+            if line.trim().is_empty() && wirth_depth == 0 {
+                continue;
+            }
+            let stripped = strip_wirth_comments(line, &mut wirth_depth);
             if stripped.trim().is_empty() {
                 continue;
             }
@@ -10664,6 +10765,25 @@ mod tests {
         assert_eq!(
             minify_code(a68, "algol68"),
             "INT x := 1; print(\"keep co # comment this\");\nx +:= 1\n"
+        );
+    }
+
+    #[test]
+    fn minify_modula_oberon_nested_comments_keep_strings() {
+        // Modula-2/Oberon was an unknown language, so
+        // `(* ... *)` comments were kept. They nest (the
+        // inner `*)` does not close the outer comment),
+        // markers in '...'/"..." strings and `<* *>` pragmas
+        // are content, and `{1,2}` set constructors and
+        // `a * b` multiplication are code.
+        let m2 = "MODULE M; (* header (* nested *) still comment *)\nVAR s := \"keep (* this *)\"; c := '(*'; set := {1,2};\n<* ASSERT x *> BEGIN x := a * b (* note *) + c (* multi\nline *) END M.\n";
+        assert_eq!(
+            minify_code(m2, "modula2"),
+            "MODULE M;\nVAR s := \"keep (* this *)\"; c := '(*'; set := {1,2};\n<* ASSERT x *> BEGIN x := a * b + c\nEND M.\n"
+        );
+        assert_eq!(
+            minify_code("MODULE O; (* c *) BEGIN END O.\n", "oberon"),
+            "MODULE O; BEGIN END O.\n"
         );
     }
 

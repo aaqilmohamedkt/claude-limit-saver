@@ -1808,3 +1808,22 @@ fn code_algol_comments_inferred_from_extension() {
         "begin\n print(`keep comment ; this')\nend\n"
     );
 }
+
+#[test]
+fn code_modula_comments_inferred_from_extension() {
+    // .mod infers Modula-2: nested `(* ... *)` dropped,
+    // markers in strings kept.
+    let path = std::env::temp_dir().join("clsaver-modula-test.mod");
+    std::fs::write(
+        &path,
+        "MODULE M; (* outer (* inner *) still *)\nBEGIN WriteString(\"keep (* this *)\") END M.\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "MODULE M;\nBEGIN WriteString(\"keep (* this *)\") END M.\n"
+    );
+}

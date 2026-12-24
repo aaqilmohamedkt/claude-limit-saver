@@ -485,6 +485,7 @@ fn lang_of(args: &[String], text: &str) -> String {
             "bas" | "vb" | "vbs" | "bi" => Some("basic"),
             "alg" | "algol" | "a60" => Some("algol60"),
             "a68" => Some("algol68"),
+            "mod" | "ob2" | "cp" => Some("modula2"),
             "sas" => Some("sas"),
             "do" | "ado" | "mata" => Some("stata"),
             "jl" => Some("julia"),
