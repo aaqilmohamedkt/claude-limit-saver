@@ -3994,6 +3994,74 @@ fn strip_ada_comments(line: &str) -> String {
     line.to_string()
 }
 
+/// Strip COBOL comments from one line: floating `*>` comments
+/// and fixed-format comment lines (`*` or `/` in column 7,
+/// after a sequence area of digits/spaces). Markers inside
+/// `'...'`/`"..."` literals (doubled quote is an escaped quote,
+/// so `X"..."` hex literals are covered too) and inside
+/// `COPY ... REPLACING ==pseudo-text==` (which may span lines;
+/// `in_pseudo` carries that state) are content. Compiler
+/// directives (`>>SOURCE ...`) and fixed-format debug lines
+/// (`D` in column 7) stay verbatim. A glued `*>` after a name
+/// is left alone, so nothing that could be code is dropped.
+fn strip_cobol_comments(line: &str, in_pseudo: &mut bool) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    if !*in_pseudo {
+        if line.trim_start().starts_with(">>") {
+            return line.to_string();
+        }
+        if chars.len() >= 7
+            && chars[..6].iter().all(|c| c.is_ascii_digit() || *c == ' ')
+            && matches!(chars[6], '*' | '/')
+        {
+            return String::new();
+        }
+    }
+    let mut i = 0;
+    while i < chars.len() {
+        if *in_pseudo {
+            if chars[i] == '=' && chars.get(i + 1) == Some(&'=') {
+                *in_pseudo = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        match chars[i] {
+            '"' | '\'' => {
+                let quote = chars[i];
+                i += 1;
+                while i < chars.len() {
+                    if chars[i] == quote {
+                        if chars.get(i + 1) == Some(&quote) {
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            '=' if chars.get(i + 1) == Some(&'=') => {
+                *in_pseudo = true;
+                i += 2;
+            }
+            '*' if chars.get(i + 1) == Some(&'>')
+                && (i == 0
+                    || chars[i - 1].is_whitespace()
+                    || matches!(chars[i - 1], '.' | ')' | ']' | '"' | '\'')) =>
+            {
+                return chars[..i].iter().collect::<String>().trim_end().to_string();
+            }
+            _ => i += 1,
+        }
+    }
+    line.to_string()
+}
+
 /// Strip `;` line comments and nested `#| ... |#` block comments
 /// from a Lisp-family line (Common Lisp / Emacs Lisp / Scheme /
 /// Racket / Clojure), keeping `;` inside strings (which may span
@@ -4678,6 +4746,10 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             .find(|l| !l.is_empty())
             .is_some_and(|l| l == "vim9script" || l.starts_with("vim9script "));
     let mut vim_heredoc: Option<(String, bool)> = None;
+    // COBOL: floating `*>` and fixed-format column-7 comments;
+    // markers inside literals and ==pseudo-text== are content.
+    let cobol_lang = matches!(lang_lower.as_str(), "cobol" | "cbl" | "cob" | "cpy");
+    let mut cobol_pseudo = false;
     let mut ps_block = false;
     let mut ps_here: Option<char> = None;
     // Perl: POD blocks (`=head1` ... `=cut`) are documentation,
@@ -4869,6 +4941,18 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             }
             let stripped = strip_vhdl_comments(line, &mut vhdl_block);
             if stripped.trim().is_empty() {
+                continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if cobol_lang {
+            if line.trim().is_empty() && !cobol_pseudo {
+                continue;
+            }
+            let was_pseudo = cobol_pseudo;
+            let stripped = strip_cobol_comments(line, &mut cobol_pseudo);
+            if stripped.trim().is_empty() && !was_pseudo {
                 continue;
             }
             out_lines.push(stripped);
@@ -8805,6 +8889,18 @@ mod tests {
         assert_eq!(
             minify_code(vim9, "vim"),
             "vim9script\nvar x = \"keep # this\"\nvar y = $\"val {x .. \"inner #\"} end\"\nhi Normal guifg=#ffffff\n"
+        );
+    }
+
+    #[test]
+    fn minify_cobol_floating_and_fixed_comments_keep_literals() {
+        // COBOL was an unknown language, so `*>` and column-7
+        // comments were kept whole. Markers in literals and
+        // ==pseudo-text== are content; directives stay verbatim.
+        let cobol = ">>SOURCE FORMAT FREE\n       IDENTIFICATION DIVISION.\n      * fixed comment\n000200/ page eject comment\n       PROGRAM-ID. DEMO. *> floating\n       DATA DIVISION.\n       01 MSG PIC X(20) VALUE \"keep *> this \"\" ok\". *> tail\n       01 HEXV PIC X(4) VALUE X\"2A3E\".\n       01 Q PIC X(9) VALUE 'it''s *> x'.\n       PROCEDURE DIVISION.\n           COPY REPLACING ==OLD *> TEXT== BY ==NEW==. *> tail\n           DISPLAY MSG. *> show it\n           STOP RUN.\n";
+        assert_eq!(
+            minify_code(cobol, "cobol"),
+            ">>SOURCE FORMAT FREE\n       IDENTIFICATION DIVISION.\n       PROGRAM-ID. DEMO.\n       DATA DIVISION.\n       01 MSG PIC X(20) VALUE \"keep *> this \"\" ok\".\n       01 HEXV PIC X(4) VALUE X\"2A3E\".\n       01 Q PIC X(9) VALUE 'it''s *> x'.\n       PROCEDURE DIVISION.\n           COPY REPLACING ==OLD *> TEXT== BY ==NEW==.\n           DISPLAY MSG.\n           STOP RUN.\n"
         );
     }
 

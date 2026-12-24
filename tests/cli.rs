@@ -1479,6 +1479,25 @@ fn code_vim_comments_inferred_from_extension() {
 }
 
 #[test]
+fn code_cobol_comments_inferred_from_extension() {
+    // .cbl infers COBOL: floating and column-7 comments
+    // dropped, markers in literals kept.
+    let path = std::env::temp_dir().join("clsaver-cobol-test.cbl");
+    std::fs::write(
+        &path,
+        "       IDENTIFICATION DIVISION.\n      * fixed comment\n       PROGRAM-ID. DEMO. *> floating\n           DISPLAY \"keep *> this\". *> tail\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. DEMO.\n           DISPLAY \"keep *> this\".\n"
+    );
+}
+
+#[test]
 fn code_tex_percent_comments_inferred_from_extension() {
     // .tex infers LaTeX: % comments dropped, \% kept, blank
     // line (paragraph break) preserved.

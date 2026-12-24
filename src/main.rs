@@ -470,6 +470,7 @@ fn lang_of(args: &[String], text: &str) -> String {
             "tex" | "sty" | "cls" | "ltx" => Some("latex"),
             "vhd" | "vhdl" => Some("vhdl"),
             "vim" => Some("vim"),
+            "cbl" | "cob" | "cpy" | "cobol" => Some("cobol"),
             "jl" => Some("julia"),
             "ps1" | "psm1" => Some("powershell"),
             "mk" => Some("make"),
