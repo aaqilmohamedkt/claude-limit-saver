@@ -5161,6 +5161,80 @@ fn strip_oz_comments(line: &str, block: &mut bool) -> String {
     }
 }
 
+/// Strip Newspeak nested `(* ... *)` comments (depth in
+/// `block`). Markers inside `'...'` strings (`''` is an
+/// escaped quote, may span lines, carried in `in_string`),
+/// `#'...'` quoted symbols and `$x` character literals
+/// are content. Removing a comment does not glue tokens.
+fn strip_newspeak_comments(line: &str, block: &mut usize, in_string: &mut bool) -> String {
+    let started_block = *block > 0;
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<char> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if *block > 0 {
+            if chars[i..].starts_with(&['(', '*']) {
+                *block += 1;
+                i += 2;
+            } else if chars[i..].starts_with(&['*', ')']) {
+                *block -= 1;
+                i += 2;
+                if *block == 0
+                    && out.last().is_some_and(|c| !c.is_whitespace())
+                    && chars.get(i).is_some_and(|c| !c.is_whitespace())
+                {
+                    out.push(' ');
+                }
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if *in_string {
+            out.push(chars[i]);
+            i += 1;
+            if chars[i - 1] == '\'' {
+                if chars.get(i) == Some(&'\'') {
+                    out.push('\'');
+                    i += 1;
+                } else {
+                    *in_string = false;
+                }
+            }
+            continue;
+        }
+        if chars[i..].starts_with(&['(', '*']) {
+            *block = 1;
+            i += 2;
+            continue;
+        }
+        if chars[i] == '$' && i + 1 < chars.len() {
+            out.push('$');
+            out.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
+        if chars[i] == '\'' || (chars[i] == '#' && chars.get(i + 1) == Some(&'\'')) {
+            if chars[i] == '#' {
+                out.push('#');
+                i += 1;
+            }
+            out.push('\'');
+            i += 1;
+            *in_string = true;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    let text: String = out.iter().collect();
+    if started_block && !*in_string {
+        text.trim().to_string()
+    } else {
+        text.trim_end().to_string()
+    }
+}
+
 /// Strip a Rebol/Red `;` line comment. Markers inside
 /// `"..."` strings and `#"c"` character literals (`^`
 /// escapes the next character, so `^"` does not end a
@@ -6858,6 +6932,11 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     // strings, quoted atoms and `&x` chars are content.
     let oz_lang = matches!(lang_lower.as_str(), "oz" | "mozart");
     let mut oz_block = false;
+    // Newspeak: nested `(* ... *)` comments; markers in
+    // strings, quoted symbols and `$x` chars are content.
+    let newspeak_lang = lang_lower == "newspeak";
+    let mut newspeak_block = 0usize;
+    let mut newspeak_string = false;
     let mut q_block = false;
     // SAS: `* ... ;` / `%* ... ;` statement and `/* ... */`
     // block comments; markers in strings and DATALINES data
@@ -7335,6 +7414,18 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             }
             let stripped = strip_oz_comments(line, &mut oz_block);
             if stripped.trim().is_empty() {
+                continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if newspeak_lang {
+            if line.trim().is_empty() && !newspeak_string {
+                continue;
+            }
+            let was_string = newspeak_string;
+            let stripped = strip_newspeak_comments(line, &mut newspeak_block, &mut newspeak_string);
+            if stripped.trim().is_empty() && !was_string {
                 continue;
             }
             out_lines.push(stripped);
@@ -11600,6 +11691,15 @@ mod tests {
         assert_eq!(
             minify_code(f, "factor"),
             "USE: math ;\n: sq ( x -- y ) dup * ;\n\"keep ! this \\\"q\\\"\" print CHAR: ! emit set!\n\"\"\"multi ! keep\nline ! keep\"\"\" print\n"
+        );
+    }
+
+    #[test]
+    fn minify_newspeak_paren_comments_keep_strings() {
+        let code = "(* header (* nested *) still *)\nclass Foo = (\n  x ::= 'keep (* this *) it''s'. (* tail *)\n  y ::= $* z ::= #'sym (* keep *)' w ::= a(*glued*)b.\n  s ::= 'multi\n\nline (* keep *)'. (* tail2 *)\n)\n";
+        assert_eq!(
+            minify_code(code, "newspeak"),
+            "class Foo = (\n  x ::= 'keep (* this *) it''s'.\n  y ::= $* z ::= #'sym (* keep *)' w ::= a b.\n  s ::= 'multi\n\nline (* keep *)'.\n)\n"
         );
     }
 

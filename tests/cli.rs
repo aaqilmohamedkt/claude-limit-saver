@@ -1964,3 +1964,16 @@ fn code_oz_comments_inferred_from_extension() {
         "declare X = \"100% keep\"\n"
     );
 }
+
+#[test]
+fn code_newspeak_comments_inferred_from_extension() {
+    let path = std::env::temp_dir().join("clsaver-newspeak-test.ns");
+    std::fs::write(&path, "(* header *)\nx ::= 'keep (* this *)'. (* tail *)\n").unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "x ::= 'keep (* this *)'.\n"
+    );
+}
