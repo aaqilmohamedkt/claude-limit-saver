@@ -4238,6 +4238,110 @@ fn strip_smalltalk_comments(line: &str, in_comment: &mut bool, in_string: &mut b
     out.iter().collect::<String>().trim_end().to_string()
 }
 
+/// Strip Forth comments from one line: a standalone `\` token
+/// comments out the rest of the line and a standalone `(`
+/// token starts a comment ending at the next `)` (which may be
+/// on a later line; `in_comment` carries that state). Glued
+/// forms (`(foo)`, `a\b`) are ordinary word names and stay.
+/// Markers inside string-parsing words (`." ... "`, `S" ... "`,
+/// `C" ... "`, `ABORT" ... "`, escaped `S\" ... "`) are
+/// content, as is the token after `CHAR`/`[CHAR]`/`'`/`[']`/
+/// `POSTPONE` (`CHAR (` is a character literal, not a comment).
+/// Removing a comment must not glue tokens together.
+fn strip_forth_comments(line: &str, in_comment: &mut bool) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<char> = Vec::new();
+    let mut i = 0;
+    let mut skip_spaces = false;
+    // Copy the token starting at `i` (and any string it parses)
+    // verbatim, advancing `i` past it.
+    while i < chars.len() {
+        if *in_comment {
+            if chars[i] == ')' {
+                *in_comment = false;
+                i += 1;
+                if out.iter().all(|c| c.is_whitespace()) {
+                    // Comment led the line: drop the space after it.
+                    out.clear();
+                    skip_spaces = true;
+                } else if out.last().is_some_and(|c| !c.is_whitespace())
+                    && chars.get(i).is_some_and(|c| !c.is_whitespace())
+                {
+                    out.push(' ');
+                }
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if skip_spaces && chars[i].is_whitespace() {
+            i += 1;
+            continue;
+        }
+        skip_spaces = false;
+        if chars[i].is_whitespace() {
+            // Collapse a space run left around a removed comment.
+            if !(chars[i] == ' '
+                && out.last() == Some(&' ')
+                && out.iter().any(|c| !c.is_whitespace()))
+            {
+                out.push(chars[i]);
+            }
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < chars.len() && !chars[i].is_whitespace() {
+            i += 1;
+        }
+        let token: String = chars[start..i].iter().collect();
+        let upper = token.to_ascii_uppercase();
+        if token == "\\" {
+            break;
+        }
+        if token == "(" {
+            *in_comment = true;
+            continue;
+        }
+        out.extend(chars[start..i].iter());
+        if matches!(upper.as_str(), "CHAR" | "[CHAR]" | "'" | "[']" | "POSTPONE") {
+            // The next token is a name/character, not code: copy
+            // the gap and that token without interpreting it.
+            while i < chars.len() && chars[i].is_whitespace() {
+                out.push(chars[i]);
+                i += 1;
+            }
+            while i < chars.len() && !chars[i].is_whitespace() {
+                out.push(chars[i]);
+                i += 1;
+            }
+        } else if token.len() > 1
+            && token.ends_with('"')
+            && token[..token.len() - 1]
+                .chars()
+                .all(|c| c.is_ascii_alphabetic() || c == '.' || c == '\\')
+        {
+            // String-parsing word: content runs to the next `"`.
+            // `S\"` honours backslash escapes (`\"` is content).
+            let escaped = upper == "S\\\"";
+            while i < chars.len() {
+                out.push(chars[i]);
+                if escaped && chars[i] == '\\' && i + 1 < chars.len() {
+                    out.push(chars[i + 1]);
+                    i += 2;
+                    continue;
+                }
+                let closed = chars[i] == '"';
+                i += 1;
+                if closed {
+                    break;
+                }
+            }
+        }
+    }
+    out.iter().collect::<String>().trim_end().to_string()
+}
+
 /// Strip `;` line comments and nested `#| ... |#` block comments
 /// from a Lisp-family line (Common Lisp / Emacs Lisp / Scheme /
 /// Racket / Clojure), keeping `;` inside strings (which may span
@@ -4935,6 +5039,10 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     let smalltalk_lang = lang_lower == "smalltalk";
     let mut smalltalk_comment = false;
     let mut smalltalk_string = false;
+    // Forth: standalone `\` line and `( ... )` comments;
+    // markers in ." / S" strings and CHAR literals are content.
+    let forth_lang = matches!(lang_lower.as_str(), "forth" | "fth" | "4th" | "frt");
+    let mut forth_comment = false;
     let mut ps_block = false;
     let mut ps_here: Option<char> = None;
     // Perl: POD blocks (`=head1` ... `=cut`) are documentation,
@@ -5163,6 +5271,17 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             let stripped =
                 strip_smalltalk_comments(line, &mut smalltalk_comment, &mut smalltalk_string);
             if stripped.trim().is_empty() && !was_string {
+                continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if forth_lang {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let stripped = strip_forth_comments(line, &mut forth_comment);
+            if stripped.trim().is_empty() {
                 continue;
             }
             out_lines.push(stripped);
@@ -9137,6 +9256,19 @@ mod tests {
         assert_eq!(
             minify_code(st, "smalltalk"),
             "| x |\nx := 'keep \" this'.\ny := 'it''s \" ok'.\nz := #'sym \" bol'.\nTranscript show: $\" ; show: $' ; cr.\na b.\nmsg := 'first \" line\n\nsecond line'.\n"
+        );
+    }
+
+    #[test]
+    fn minify_forth_comments_keep_strings_and_char_literals() {
+        // Forth was an unknown language, so `\` and `( ... )`
+        // comments were kept whole. Markers in ." / S" / S\"
+        // strings and after CHAR/' are content; glued `(foo)`
+        // is a word name; removing a comment must not glue.
+        let fth = "\\ header\n: SQUARE ( n -- n2 ) DUP * ; \\ square it\n: GREET .\" keep \\ ( this ) \" ;\n: PATH S\\\" a \\\" \\\\ b\" TYPE ; ( tail )\nCHAR ( EMIT [CHAR] \\ EMIT ' ( DROP\n: X ( multi\nline ) 1 ;\n(foo) BAR a\\b\n";
+        assert_eq!(
+            minify_code(fth, "forth"),
+            ": SQUARE DUP * ;\n: GREET .\" keep \\ ( this ) \" ;\n: PATH S\\\" a \\\" \\\\ b\" TYPE ;\nCHAR ( EMIT [CHAR] \\ EMIT ' ( DROP\n: X\n1 ;\n(foo) BAR a\\b\n"
         );
     }
 

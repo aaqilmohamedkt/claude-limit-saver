@@ -1536,6 +1536,25 @@ fn code_smalltalk_comments_inferred_from_extension() {
 }
 
 #[test]
+fn code_forth_comments_inferred_from_extension() {
+    // .fth infers Forth: `\` and `( ... )` comments dropped,
+    // markers in ." strings and CHAR literals kept.
+    let path = std::env::temp_dir().join("clsaver-forth-test.fth");
+    std::fs::write(
+        &path,
+        "\\ header\n: SQ ( n -- n2 ) DUP * ; \\ tail\n: HI .\" keep \\ ( x ) \" ;\nCHAR ( EMIT\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        ": SQ DUP * ;\n: HI .\" keep \\ ( x ) \" ;\nCHAR ( EMIT\n"
+    );
+}
+
+#[test]
 fn code_tex_percent_comments_inferred_from_extension() {
     // .tex infers LaTeX: % comments dropped, \% kept, blank
     // line (paragraph break) preserved.
