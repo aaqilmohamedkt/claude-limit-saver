@@ -4487,6 +4487,92 @@ fn strip_mumps_comments(line: &str) -> String {
     out.iter().collect::<String>().trim_end().to_string()
 }
 
+/// Strip a BASIC/VB comment: `'` to end of line, and a
+/// `REM` statement (at line start, after a line number, or
+/// after a `:` statement separator) to end of line. Markers
+/// inside `"..."` strings (`""` is an escaped quote) are
+/// content, and `REM` inside a name (`REMARK`, `x = rem + 1`)
+/// is code. An unterminated string keeps the rest of the line.
+fn strip_basic_comments(line: &str) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<char> = Vec::new();
+    let mut i = 0;
+    // True where a statement can start: line start, after a
+    // leading line number, or after `:`.
+    let mut stmt_start = true;
+    while i < chars.len() {
+        let c = chars[i];
+        if stmt_start {
+            // Skip a leading line number: `10 REM ...`.
+            let mut j = i;
+            while j < chars.len() && (chars[j] == ' ' || chars[j] == '\t') {
+                j += 1;
+            }
+            let num_start = j;
+            while j < chars.len() && chars[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > num_start && j < chars.len() && (chars[j] == ' ' || chars[j] == '\t') {
+                // Only treat digits as a line number when what
+                // follows could start a statement; the digits
+                // themselves are kept either way.
+                let mut k = j;
+                while k < chars.len() && (chars[k] == ' ' || chars[k] == '\t') {
+                    k += 1;
+                }
+                if is_basic_rem(&chars, k) {
+                    out.extend_from_slice(&chars[i..k]);
+                    break;
+                }
+            } else if is_basic_rem(&chars, j) {
+                out.extend_from_slice(&chars[i..j]);
+                break;
+            }
+            stmt_start = false;
+        }
+        match c {
+            '\'' => break,
+            ':' => {
+                out.push(c);
+                i += 1;
+                stmt_start = true;
+            }
+            '"' => {
+                out.push(c);
+                i += 1;
+                while i < chars.len() {
+                    out.push(chars[i]);
+                    i += 1;
+                    if chars[i - 1] == '"' {
+                        if i < chars.len() && chars[i] == '"' {
+                            out.push(chars[i]);
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+            _ => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out.iter().collect::<String>().trim_end().to_string()
+}
+
+/// True when `REM` (any case) starts at `i` as a whole word:
+/// followed by a space, tab, `:` or end of line, so names
+/// like `REMARK` do not count.
+fn is_basic_rem(chars: &[char], i: usize) -> bool {
+    i + 2 < chars.len()
+        && chars[i].eq_ignore_ascii_case(&'r')
+        && chars[i + 1].eq_ignore_ascii_case(&'e')
+        && chars[i + 2].eq_ignore_ascii_case(&'m')
+        && (i + 3 == chars.len() || matches!(chars[i + 3], ' ' | '\t' | ':'))
+}
+
 /// Strip an AWK `#` line comment. Markers inside `"..."`
 /// strings (backslash escapes) and `/.../` regex literals
 /// are content; a `/` after a value is division (`a / b`,
@@ -5836,6 +5922,13 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     // ("" escaped quote) are content. `.m` is not inferred
     // (also MATLAB/Objective-C); use `--lang mumps`.
     let mumps_lang = matches!(lang_lower.as_str(), "mumps" | "m");
+    // BASIC/VB: `'` and statement-start `REM` comments;
+    // markers in "..." strings ("" escaped quote) and
+    // names like REMARK are content.
+    let basic_lang = matches!(
+        lang_lower.as_str(),
+        "basic" | "vb" | "vbnet" | "vba" | "vbscript" | "qbasic" | "freebasic"
+    );
     let mut q_block = false;
     // SAS: `* ... ;` / `%* ... ;` statement and `/* ... */`
     // block comments; markers in strings and DATALINES data
@@ -6198,6 +6291,17 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 continue;
             }
             let stripped = strip_mumps_comments(line);
+            if stripped.trim().is_empty() {
+                continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if basic_lang {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let stripped = strip_basic_comments(line);
             if stripped.trim().is_empty() {
                 continue;
             }
@@ -10357,6 +10461,19 @@ mod tests {
         assert_eq!(
             minify_code(m, "mumps"),
             " SET X=\"keep ; this\"\n SET Y=A+B\n WRITE \"a \"\" ; b\",!\n QUIT\n"
+        );
+    }
+
+    #[test]
+    fn minify_basic_rem_and_apostrophe_comments_keep_strings() {
+        // BASIC/VB was an unknown language, so `REM` and `'`
+        // comments were kept. Markers in strings ("" escaped
+        // quote) are content, and REMARK / a `rem` variable
+        // are code, not comments.
+        let bas = "10 REM header\n20 PRINT \"keep REM ' this\" ' greet\n30 X = 1 : REM note\n40 REMARK = rem + 1 ' tail\n50 PRINT \"a \"\" ' b\"\n60 END\n";
+        assert_eq!(
+            minify_code(bas, "basic"),
+            "10\n20 PRINT \"keep REM ' this\"\n30 X = 1 :\n40 REMARK = rem + 1\n50 PRINT \"a \"\" ' b\"\n60 END\n"
         );
     }
 

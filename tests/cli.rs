@@ -1769,3 +1769,22 @@ fn code_mumps_comments_inferred_from_extension() {
         " SET X=\"keep ; this\"\n QUIT\n"
     );
 }
+
+#[test]
+fn code_basic_comments_inferred_from_extension() {
+    // .bas infers BASIC: `REM`/`'` comments dropped, markers
+    // in strings kept.
+    let path = std::env::temp_dir().join("clsaver-basic-test.bas");
+    std::fs::write(
+        &path,
+        "10 REM header\n20 PRINT \"keep REM ' this\" ' greet\n30 END\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "10\n20 PRINT \"keep REM ' this\"\n30 END\n"
+    );
+}
