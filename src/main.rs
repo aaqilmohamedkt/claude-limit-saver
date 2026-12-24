@@ -496,6 +496,7 @@ fn lang_of(args: &[String], text: &str) -> String {
             "oz" => Some("oz"),
             "ns" | "newspeak" => Some("newspeak"),
             "agda" => Some("agda"),
+            "idr" => Some("idris"),
             "sas" => Some("sas"),
             "do" | "ado" | "mata" => Some("stata"),
             "jl" => Some("julia"),

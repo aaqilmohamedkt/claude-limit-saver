@@ -1996,3 +1996,22 @@ fn code_agda_comments_inferred_from_extension() {
         "{-# OPTIONS --guardedness #-}\nx = \"-- keep\"\ny = 1\n"
     );
 }
+
+#[test]
+fn code_idris_comments_inferred_from_extension() {
+    // .idr infers Idris: `|||`, `--` and `{- -}` comments
+    // dropped, `%` directives and string markers kept.
+    let path = std::env::temp_dir().join("clsaver-idris-test.idr");
+    std::fs::write(
+        &path,
+        "||| Doc\n%default total\n-- header\nx = \"-- keep\" -- tail\n{- block -} y = 1\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "%default total\nx = \"-- keep\"\ny = 1\n"
+    );
+}
