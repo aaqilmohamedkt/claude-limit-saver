@@ -4599,14 +4599,22 @@ fn is_algol_word(chars: &[char], i: usize, word: &str) -> bool {
             || !(chars[i + w.len()].is_alphanumeric() || chars[i + w.len()] == '_'))
 }
 
-/// Strip ALGOL comments. ALGOL 60: `comment ... ;` (may
+/// Strip ALGOL/Simula comments. ALGOL 60 and Simula:
+/// `comment ... ;` (may
 /// span lines) and the text after `end` up to `;`, `end`
 /// or `else`. ALGOL 68: `co ... co`, `comment ...
 /// comment` and `# ... #` (may span lines). Markers
 /// inside `"..."` strings (`""` is an escaped quote) and,
-/// in ALGOL 60, `` `...' `` strings are content. An
+/// in ALGOL 60, `` `...' `` strings and in Simula
+/// `'x'` character constants are content; Simula also
+/// has `! ... ;` as an equivalent of `comment`. An
 /// unterminated string/comment keeps/drops the rest.
-fn strip_algol_comments(line: &str, algol68: bool, state: &mut Option<AlgolComment>) -> String {
+fn strip_algol_comments(
+    line: &str,
+    algol68: bool,
+    simula: bool,
+    state: &mut Option<AlgolComment>,
+) -> String {
     let chars: Vec<char> = line.chars().collect();
     let mut out: Vec<char> = Vec::new();
     let mut i = 0;
@@ -4664,7 +4672,11 @@ fn strip_algol_comments(line: &str, algol68: bool, state: &mut Option<AlgolComme
         if c != ' ' && c != '\t' {
             just_removed = false;
         }
-        if c == '"' || (c == '`' && !algol68) {
+        if simula && c == '\'' && chars.get(i + 2) == Some(&'\'') {
+            // Simula character constant, e.g. `'!'`.
+            out.extend_from_slice(&chars[i..i + 3]);
+            i += 3;
+        } else if c == '"' || (c == '`' && !algol68 && !simula) {
             let close = if c == '"' { '"' } else { '\'' };
             out.push(c);
             i += 1;
@@ -4689,6 +4701,12 @@ fn strip_algol_comments(line: &str, algol68: bool, state: &mut Option<AlgolComme
         } else if algol68 && is_algol_word(&chars, i, "co") {
             i += 2;
             *state = Some(AlgolComment::Co);
+        } else if simula && c == '!' {
+            if matches!(out.last(), Some(d) if d.is_alphanumeric() || *d == '_') {
+                out.push(' ');
+            }
+            i += 1;
+            *state = Some(AlgolComment::Semi);
         } else if is_algol_word(&chars, i, "comment") {
             i += 7;
             *state = Some(if algol68 {
@@ -6304,6 +6322,10 @@ pub fn minify_code(code: &str, lang: &str) -> String {
         _ => None,
     };
     let mut algol_comment: Option<AlgolComment> = None;
+    // Simula: ALGOL 60 `comment ... ;` / `end <text>`
+    // comments plus `! ... ;`; markers in strings and
+    // `'x'` character constants are content.
+    let simula_lang = matches!(lang_lower.as_str(), "simula" | "simula67" | "simula-67");
     // Modula-2/Oberon: nested `(* ... *)` comments only
     // (no `//`, `{ }` is a set constructor); `<* ... *>`
     // pragmas are kept, markers in strings are content.
@@ -6700,7 +6722,18 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             if line.trim().is_empty() && algol_comment.is_none() {
                 continue;
             }
-            let stripped = strip_algol_comments(line, algol68, &mut algol_comment);
+            let stripped = strip_algol_comments(line, algol68, false, &mut algol_comment);
+            if stripped.trim().is_empty() {
+                continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if simula_lang {
+            if line.trim().is_empty() && algol_comment.is_none() {
+                continue;
+            }
+            let stripped = strip_algol_comments(line, false, true, &mut algol_comment);
             if stripped.trim().is_empty() {
                 continue;
             }
@@ -10950,6 +10983,20 @@ mod tests {
         assert_eq!(
             minify_code(e, "eiffel"),
             "class HELLO\nfeature\n make do print (\"keep -- this %\"q%\"\")\n  c := '-'; d := '%N'; e := '%''; x := a - -1\n  s := \"[\n   keep -- verbatim\n   ]\"\n  t := \"keep -- %\n   continued -- here\"\n end\nend\n"
+        );
+    }
+
+    #[test]
+    fn minify_simula_comment_and_bang_keep_strings() {
+        // Simula was an unknown language, so comments were
+        // kept. `comment ... ;` (multi-line), `! ... ;` and
+        // `end <text>;` strip, while markers in strings,
+        // `'!'` character constants and names like
+        // commentx are content.
+        let sim = "begin comment header;\n integer x; ! set\n x;\n x := 1; OutText(\"keep comment ! this;\"); c := '!'; commentvar := commentx + 1\nend program;\n";
+        assert_eq!(
+            minify_code(sim, "simula"),
+            "begin\n integer x;\n x := 1; OutText(\"keep comment ! this;\"); c := '!'; commentvar := commentx + 1\nend\n"
         );
     }
 

@@ -1846,3 +1846,22 @@ fn code_eiffel_comments_inferred_from_extension() {
         "class HELLO\nfeature make do print (\"keep -- this\") end\nend\n"
     );
 }
+
+#[test]
+fn code_simula_comments_inferred_from_extension() {
+    // .sim infers Simula: `comment ... ;` and `! ... ;`
+    // dropped, markers in strings kept.
+    let path = std::env::temp_dir().join("clsaver-simula-test.sim");
+    std::fs::write(
+        &path,
+        "begin comment header; ! note; OutText(\"keep ! this;\") end program;\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "begin OutText(\"keep ! this;\") end\n"
+    );
+}
