@@ -4238,6 +4238,71 @@ fn strip_smalltalk_comments(line: &str, in_comment: &mut bool, in_string: &mut b
     out.iter().collect::<String>().trim_end().to_string()
 }
 
+/// Strip Self `"..."` comments from one line. Comments may
+/// span lines (`in_comment` carries that state, body dropped)
+/// and have no escape: the next `"` ends one. Markers inside
+/// `'...'` strings (which may also span lines; `in_string`
+/// carries that state, body verbatim, backslash escapes the
+/// next character, so `\'` does not end the string and `''`
+/// is the empty string) are content. Removing a comment must
+/// not glue tokens together.
+fn strip_self_comments(line: &str, in_comment: &mut bool, in_string: &mut bool) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<char> = Vec::new();
+    let mut i = 0;
+    let mut pending_space = false;
+    while i < chars.len() {
+        if *in_comment {
+            if chars[i] == '"' {
+                *in_comment = false;
+                pending_space = true;
+            }
+            i += 1;
+            continue;
+        }
+        if *in_string {
+            out.push(chars[i]);
+            if chars[i] == '\\' && i + 1 < chars.len() {
+                out.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            if chars[i] == '\'' {
+                *in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        match chars[i] {
+            '"' => {
+                *in_comment = true;
+                i += 1;
+            }
+            '\'' => {
+                if pending_space && out.last().is_some_and(|c| !c.is_whitespace()) {
+                    out.push(' ');
+                }
+                pending_space = false;
+                *in_string = true;
+                out.push(chars[i]);
+                i += 1;
+            }
+            c => {
+                if pending_space
+                    && !c.is_whitespace()
+                    && out.last().is_some_and(|p| !p.is_whitespace())
+                {
+                    out.push(' ');
+                }
+                pending_space = false;
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out.iter().collect::<String>().trim_end().to_string()
+}
+
 /// Strip APL `⍝` line comments from one line, keeping `⍝`
 /// inside `'...'` character vectors (`''` is an escaped
 /// quote). An unterminated string keeps the rest of the line.
@@ -6608,6 +6673,11 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     // R); use `--lang rebol` for those files.
     let rebol_lang = matches!(lang_lower.as_str(), "rebol" | "red");
     let mut rebol_brace = 0usize;
+    // Self: `"..."` comments (may span lines); markers in
+    // `'...'` strings (backslash escapes) are content.
+    let self_lang = lang_lower == "self";
+    let mut self_comment = false;
+    let mut self_string = false;
     let mut q_block = false;
     // SAS: `* ... ;` / `%* ... ;` statement and `/* ... */`
     // block comments; markers in strings and DATALINES data
@@ -7050,6 +7120,18 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             let was_triple = factor_triple;
             let stripped = strip_factor_comments(line, &mut factor_triple);
             if stripped.trim().is_empty() && !was_triple {
+                continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if self_lang {
+            if line.trim().is_empty() && !self_string {
+                continue;
+            }
+            let was_string = self_string;
+            let stripped = strip_self_comments(line, &mut self_comment, &mut self_string);
+            if stripped.trim().is_empty() && !was_string {
                 continue;
             }
             out_lines.push(stripped);
@@ -11315,6 +11397,20 @@ mod tests {
         assert_eq!(
             minify_code(f, "factor"),
             "USE: math ;\n: sq ( x -- y ) dup * ;\n\"keep ! this \\\"q\\\"\" print CHAR: ! emit set!\n\"\"\"multi ! keep\nline ! keep\"\"\" print\n"
+        );
+    }
+
+    #[test]
+    fn minify_self_quote_comments_keep_strings() {
+        // Self was an unknown language, so `"..."` comments
+        // were kept whole. Markers in strings (multi-line
+        // bodies verbatim, backslash escapes, `''` empty
+        // string) are content; removing a comment must not
+        // glue tokens.
+        let code = "\"header\ncomment\"\n(| x <- 'keep \" this'. \"tail\"\n   y = 'it\\'s \" ok'. z = ''. \"tail\"\n   w = 'first \" line\n\nsecond line'. |) \"tail\"\na\"mid\"b.\n";
+        assert_eq!(
+            minify_code(code, "self"),
+            "(| x <- 'keep \" this'.\n   y = 'it\\'s \" ok'. z = ''.\n   w = 'first \" line\n\nsecond line'. |)\na b.\n"
         );
     }
 

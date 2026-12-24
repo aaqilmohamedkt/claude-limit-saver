@@ -1922,3 +1922,18 @@ fn code_rebol_comments_inferred_from_extension() {
         "print \"keep ; this\"\nmsg: {brace ; keep} print msg\n"
     );
 }
+
+#[test]
+fn code_self_comments_inferred_from_extension() {
+    // .self infers Self: `"..."` comments dropped,
+    // markers in strings kept.
+    let path = std::env::temp_dir().join("clsaver-self-test.self");
+    std::fs::write(&path, "\"header\"\n(| x = 'keep \" this'. |) \"tail\"\n").unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "(| x = 'keep \" this'. |)\n"
+    );
+}
