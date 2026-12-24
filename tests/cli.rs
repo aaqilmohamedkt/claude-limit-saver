@@ -1276,3 +1276,22 @@ fn code_elixir_heredocs_and_sigils() {
         "defmodule M do\n  @doc \"\"\"\n  Says # hello\n\n  world\n  \"\"\"\n  def x, do: ~S(keep # this)\nend\n"
     );
 }
+
+#[test]
+fn code_erlang_percent_comments_and_triples() {
+    // .erl infers erlang: % comments are dropped, triple-quoted
+    // bodies stay verbatim.
+    let path = std::env::temp_dir().join("clsaver-erlang-test.erl");
+    std::fs::write(
+        &path,
+        "% mod\n-module(demo). % tail\ns() -> \"keep % this\".\ne() -> \"\"\"\n  body % keep\n\n  \"\"\". % tail\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "-module(demo).\ns() -> \"keep % this\".\ne() -> \"\"\"\n  body % keep\n\n  \"\"\".\n"
+    );
+}

@@ -930,6 +930,132 @@ fn strip_elixir_comments(line: &str, heredoc: &mut Option<char>) -> String {
     line.to_string()
 }
 
+/// Index just past an Erlang string/quoted atom starting at `i`
+/// (quote `q`), honouring `\` escapes.
+fn erlang_string_end(chars: &[char], i: usize, q: char) -> usize {
+    let mut j = i + 1;
+    while j < chars.len() {
+        match chars[j] {
+            '\\' => j += 2,
+            c if c == q => return j + 1,
+            _ => j += 1,
+        }
+    }
+    chars.len()
+}
+
+/// If an Erlang sigil (`~"..."`, `~s(...)`, `~b"..."`,
+/// `~s"""..."""`) opens at `i`, return (index just past it,
+/// true when it is a triple-quote sigil whose body continues
+/// on the next lines). Paired delimiters nest; uppercase
+/// sigils are verbatim (no escapes).
+fn erlang_sigil_end(chars: &[char], i: usize) -> Option<(usize, bool)> {
+    if chars[i] != '~' {
+        return None;
+    }
+    let mut j = i + 1;
+    let mut raw = false;
+    if chars.get(j).is_some_and(|c| c.is_ascii_alphabetic()) {
+        raw = chars[j].is_ascii_uppercase();
+        j += 1;
+    }
+    let open = *chars.get(j)?;
+    let close = match open {
+        '(' => ')',
+        '[' => ']',
+        '{' => '}',
+        '<' => '>',
+        '/' | '|' | '"' | '\'' | '`' | '#' => open,
+        _ => return None,
+    };
+    if open == '"' && chars.get(j + 1) == Some(&'"') && chars.get(j + 2) == Some(&'"') {
+        let mut k = j + 3;
+        while k + 2 < chars.len() {
+            if chars[k] == '"' && chars[k + 1] == '"' && chars[k + 2] == '"' {
+                return Some((k + 3, false));
+            }
+            k += 1;
+        }
+        return Some((chars.len(), true));
+    }
+    let paired = open != close;
+    let (mut depth, mut k) = (1usize, j + 1);
+    while k < chars.len() {
+        match chars[k] {
+            '\\' if !raw => k += 2,
+            c if paired && c == open => {
+                depth += 1;
+                k += 1;
+            }
+            c if c == close => {
+                depth -= 1;
+                k += 1;
+                if depth == 0 {
+                    return Some((k, false));
+                }
+            }
+            _ => k += 1,
+        }
+    }
+    Some((chars.len(), false))
+}
+
+/// Strip a trailing `%` comment from an Erlang line, keeping
+/// `%` inside strings, quoted atoms, sigils and `$%` char
+/// literals. A triple-quote opener (plain or sigil) sets
+/// `triple`; the caller keeps body lines verbatim until the
+/// closing triple. Anything unterminated keeps the rest.
+fn strip_erlang_comments(line: &str, triple: &mut bool) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '~' {
+            if let Some((end, open_triple)) = erlang_sigil_end(&chars, i) {
+                if open_triple {
+                    *triple = true;
+                }
+                i = end;
+                continue;
+            }
+        }
+        if c == '"' && chars.get(i + 1) == Some(&'"') && chars.get(i + 2) == Some(&'"') {
+            let mut k = i + 3;
+            let mut closed = None;
+            while k + 2 < chars.len() {
+                if chars[k] == '"' && chars[k + 1] == '"' && chars[k + 2] == '"' {
+                    closed = Some(k + 3);
+                    break;
+                }
+                k += 1;
+            }
+            match closed {
+                Some(end) => i = end,
+                None => {
+                    *triple = true;
+                    i = chars.len();
+                }
+            }
+            continue;
+        }
+        if c == '"' || c == '\'' {
+            i = erlang_string_end(&chars, i, c);
+            continue;
+        }
+        if c == '$' && i + 1 < chars.len() {
+            // Char literal ($%, $", $\n): the next char (or
+            // escape) is data, never a comment/string start.
+            i += if chars[i + 1] == '\\' { 3 } else { 2 };
+            continue;
+        }
+        if c == '%' {
+            return chars[..i].iter().collect::<String>().trim_end().to_string();
+        }
+        i += 1;
+    }
+    line.to_string()
+}
+
 /// Strip a trailing `#` comment from a hash-language line, keeping
 /// `#` inside quotes and `#` glued to a word (URL fragments, shell
 /// `${var#pat}`). `triple` carries Python/Julia `"""`/`'''` state
@@ -2727,6 +2853,10 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     // bodies verbatim; `#` inside strings/sigils is content.
     let elixir_lang = lang_lower == "elixir";
     let mut elixir_heredoc: Option<char> = None;
+    // Erlang: `%` comments (not `//`/`#`); triple-quoted
+    // strings/sigils keep their bodies verbatim.
+    let erlang_lang = matches!(lang_lower.as_str(), "erlang" | "erl");
+    let mut erlang_triple = false;
     let mut ps_block = false;
     let mut ps_here: Option<char> = None;
     // Perl: POD blocks (`=head1` ... `=cut`) are documentation,
@@ -2820,6 +2950,29 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             } else {
                 out_lines.push(raw.to_string());
             }
+            continue;
+        }
+        if erlang_lang {
+            if erlang_triple {
+                let trimmed = raw.trim_start();
+                if let Some(rest) = trimmed.strip_prefix("\"\"\"") {
+                    erlang_triple = false;
+                    let indent = &raw[..raw.len() - trimmed.len()];
+                    let stripped = strip_erlang_comments(rest, &mut erlang_triple);
+                    out_lines.push(format!("{indent}\"\"\"{stripped}"));
+                } else {
+                    out_lines.push(raw.to_string());
+                }
+                continue;
+            }
+            if line.trim().is_empty() {
+                continue;
+            }
+            let stripped = strip_erlang_comments(line, &mut erlang_triple);
+            if stripped.trim().is_empty() {
+                continue;
+            }
+            out_lines.push(stripped);
             continue;
         }
         if hash_lang {
@@ -6430,6 +6583,20 @@ mod tests {
         assert_eq!(
             minify_code(ex, "elixir"),
             "defmodule M do\n  @doc \"\"\"\n  Says # hello\n\n  # not a comment\n  \"\"\"\n  def hi(name), do: \"hi #{name} # !\"\n  @s ~s\"\"\"\n  sigil # body\n\n  end\n  \"\"\"\n  def x, do: ~S(keep # this)\n  def y, do: ~r/a#b/i\n  def z, do: ?#\n  def w, do: \"#{inspect(\"a # b\")} end\"\nend\n"
+        );
+    }
+
+    #[test]
+    fn minify_erlang_percent_comments_and_triples() {
+        // Erlang `%` comments were kept, so commented Erlang
+        // saved nothing. `%` in strings, quoted atoms, sigils
+        // and `$%` char literals is content; triple-quoted
+        // bodies stay verbatim and code after a closing triple
+        // is processed normally.
+        let erl = "% module\n-module(demo). % trailing\ns() -> \"keep % // this\". % tail\na() -> 'atom%name'.\nc() -> $%.\nd() -> ~s(keep % this). % tail\ne() -> \"\"\"\n  body % keep\n\n  more\n  \"\"\" ++ \"x\". % tail\nf() -> 1. % done\n";
+        assert_eq!(
+            minify_code(erl, "erlang"),
+            "-module(demo).\ns() -> \"keep % // this\".\na() -> 'atom%name'.\nc() -> $%.\nd() -> ~s(keep % this).\ne() -> \"\"\"\n  body % keep\n\n  more\n  \"\"\" ++ \"x\".\nf() -> 1.\n"
         );
     }
 
