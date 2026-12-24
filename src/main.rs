@@ -460,6 +460,7 @@ fn lang_of(args: &[String], text: &str) -> String {
             "nim" | "nims" | "nimble" => Some("nim"),
             "d" | "di" => Some("d"),
             "cr" => Some("crystal"),
+            "adb" | "ads" => Some("ada"),
             "jl" => Some("julia"),
             "ps1" | "psm1" => Some("powershell"),
             "mk" => Some("make"),

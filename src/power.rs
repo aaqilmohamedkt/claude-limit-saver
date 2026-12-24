@@ -3422,6 +3422,54 @@ fn cs_hole_scan(chars: &[char], start: usize, stack: &mut Vec<CsHoleFrame>) -> u
     j
 }
 
+/// Strip a trailing `--` comment from an Ada line, keeping `--`
+/// inside string literals (`""` is an escaped quote; backslashes
+/// are literal) and character literals (`'-'`, `'''`). A tick
+/// after an identifier or `)` is an attribute/qualified
+/// expression (`X'Length`, `T'(...)`), never a char literal, so
+/// a comment after one is still stripped. Anything unterminated
+/// keeps the rest of the line.
+fn strip_ada_comments(line: &str) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '"' => {
+                i += 1;
+                while i < chars.len() {
+                    if chars[i] == '"' {
+                        if chars.get(i + 1) == Some(&'"') {
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            '\'' => {
+                let prev_is_name = chars[..i]
+                    .iter()
+                    .rev()
+                    .find(|c| !c.is_whitespace())
+                    .is_some_and(|c| c.is_alphanumeric() || *c == '_' || *c == ')' || *c == ']');
+                if !prev_is_name && i + 2 < chars.len() && chars[i + 2] == '\'' {
+                    i += 3;
+                } else {
+                    i += 1;
+                }
+            }
+            '-' if chars.get(i + 1) == Some(&'-') => {
+                return chars[..i].iter().collect::<String>().trim_end().to_string();
+            }
+            _ => i += 1,
+        }
+    }
+    line.to_string()
+}
+
 /// Code-aware minification preserving semantics: strips comments
 /// (string-aware for //, /* */, trailing #, markup `<!-- -->` and OCaml `(* *)`;
 /// JS regex literals, Rust raw strings, PHP heredocs, CSS
@@ -3593,6 +3641,9 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     // Crystal: `#` comments; heredoc bodies are string content
     // (queued in label_heredocs), `#` in strings/%-literals kept.
     let crystal_lang = matches!(lang_lower.as_str(), "crystal" | "cr");
+    // Ada: `--` line comments only (no block comments, no `//`);
+    // `--` inside strings/char literals is content.
+    let ada_lang = matches!(lang_lower.as_str(), "ada" | "adb" | "ads");
     let mut ps_block = false;
     let mut ps_here: Option<char> = None;
     // Perl: POD blocks (`=head1` ... `=cut`) are documentation,
@@ -3761,6 +3812,17 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 continue;
             }
             let stripped = strip_crystal_comments(line, &mut label_heredocs);
+            if stripped.trim().is_empty() {
+                continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if ada_lang {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let stripped = strip_ada_comments(line);
             if stripped.trim().is_empty() {
                 continue;
             }
@@ -7432,6 +7494,19 @@ mod tests {
         assert_eq!(
             minify_code(cr, "crystal"),
             "x = \"keep # this #{d[\"a # b\"]}\"\nc = '#'\nw = %w(one #two)\nr = /a#b/\ny = <<-EOS\nbody # keep\n\n  EOS\narr << item\nputs x\n"
+        );
+    }
+
+    #[test]
+    fn minify_ada_dash_comments_keep_strings_and_chars() {
+        // Ada `--` comments were kept (unknown language). `--`
+        // inside strings (with `""` escapes) and char literals
+        // is content; attribute ticks start no char literal, and
+        // spaced double negation is not a comment.
+        let ada = "-- comment\nS : String := \"keep -- this \"\"q\"\"\"; -- tail\nC : Character := '-'; -- tail\nQ : Character := '''; -- tail\nX : Integer := A - -1; -- tail\nN : Integer := Arr'Length; -- tail\nT : Integer := Integer'(42); -- tail\n";
+        assert_eq!(
+            minify_code(ada, "ada"),
+            "S : String := \"keep -- this \"\"q\"\"\";\nC : Character := '-';\nQ : Character := ''';\nX : Integer := A - -1;\nN : Integer := Arr'Length;\nT : Integer := Integer'(42);\n"
         );
     }
 

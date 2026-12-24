@@ -1351,3 +1351,21 @@ fn code_crystal_hash_comments_and_heredocs() {
         "x = \"keep # this\"\ny = <<~EOS\nbody # keep\n\nEOS\nputs x\n"
     );
 }
+
+#[test]
+fn code_ada_dash_comments() {
+    // .adb infers ada: `--` comments are dropped string-aware.
+    let path = std::env::temp_dir().join("clsaver-ada-test.adb");
+    std::fs::write(
+        &path,
+        "-- comment\nS : String := \"keep -- this\"; -- tail\nC : Character := '-';\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "S : String := \"keep -- this\";\nC : Character := '-';\n"
+    );
+}
