@@ -1604,6 +1604,25 @@ fn code_j_comments_inferred_from_extension() {
 }
 
 #[test]
+fn code_bqn_comments_inferred_from_extension() {
+    // .bqn infers BQN: `#` comments dropped, markers in
+    // strings and character literals kept.
+    let path = std::env::temp_dir().join("clsaver-bqn-test.bqn");
+    std::fs::write(
+        &path,
+        "# header\nAvg ← {(+´𝕩)÷≠𝕩} # mean\ns ← \"keep # this\" # tail\nc ← '#' # hash\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "Avg ← {(+´𝕩)÷≠𝕩}\ns ← \"keep # this\"\nc ← '#'\n"
+    );
+}
+
+#[test]
 fn code_apl_comments_inferred_from_extension() {
     // .apl infers APL: `⍝` comments dropped, markers in
     // '...' character vectors kept.

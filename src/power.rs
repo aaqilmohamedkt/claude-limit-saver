@@ -4329,6 +4329,46 @@ fn j_opens_noun_body(stripped: &str) -> bool {
         || t.starts_with("Note'")
 }
 
+/// Strip a BQN `#` line comment, keeping `#` inside
+/// `"..."` strings (`""` is an escaped quote, so `""` alone
+/// is the empty string) and `'x'` character literals.
+/// An unterminated string keeps the rest of the line.
+fn strip_bqn_comments(line: &str) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<char> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '#' => break,
+            '"' => {
+                out.push(chars[i]);
+                i += 1;
+                while i < chars.len() {
+                    out.push(chars[i]);
+                    i += 1;
+                    if chars[i - 1] == '"' {
+                        if chars.get(i) == Some(&'"') {
+                            out.push('"');
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+            '\'' if chars.get(i + 2) == Some(&'\'') => {
+                out.extend_from_slice(&chars[i..i + 3]);
+                i += 3;
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out.iter().collect::<String>().trim_end().to_string()
+}
+
 /// SAS scanning state carried across lines.
 #[derive(Default)]
 struct SasState {
@@ -5484,6 +5524,9 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     let j_lang = matches!(lang_lower.as_str(), "j" | "jsoftware" | "ijs");
     let mut j_noun_body = false;
     let mut j_brace_noun = false;
+    // BQN: `#` line comments; markers in "..." strings and
+    // 'x' character literals are content.
+    let bqn_lang = lang_lower == "bqn";
     // SAS: `* ... ;` / `%* ... ;` statement and `/* ... */`
     // block comments; markers in strings and DATALINES data
     // are content, `*` elsewhere is multiplication.
@@ -5781,6 +5824,17 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 j_brace_noun = true;
             } else if j_opens_noun_body(&stripped) {
                 j_noun_body = true;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if bqn_lang {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let stripped = strip_bqn_comments(line);
+            if stripped.trim().is_empty() {
+                continue;
             }
             out_lines.push(stripped);
             continue;
@@ -9850,6 +9904,19 @@ mod tests {
         assert_eq!(
             minify_code(j, "j"),
             "x =: 1\ns =: 'keep NB. this'\nt =: 'it''s NB. here'\naNB =: NBx + 2\nnote =: 0 : 0\nkeep NB. this\n\nand this\n)\ny =: 3 : 0\ny + 1\n)\nz =: {{)n\nkeep NB. too\n}}\nw =: 4\n"
+        );
+    }
+
+    #[test]
+    fn minify_bqn_hash_comments_keep_strings_and_chars() {
+        // BQN was an unknown language, so `#` comments were
+        // kept. Markers in strings ("" is an escaped quote)
+        // and 'x' character literals are content, and glued
+        // comments strip too.
+        let bqn = "# header\nAvg ← {(+´𝕩)÷≠𝕩} # mean\ns ← \"keep # this\" # tail\nt ← \"a \"\"#\"\" b\" # tail\nc ← '#' # hash char\nq ← ''' # quote char\ne ← \"\" # empty\nx ← 1#glued\n";
+        assert_eq!(
+            minify_code(bqn, "bqn"),
+            "Avg ← {(+´𝕩)÷≠𝕩}\ns ← \"keep # this\"\nt ← \"a \"\"#\"\" b\"\nc ← '#'\nq ← '''\ne ← \"\"\nx ← 1\n"
         );
     }
 
