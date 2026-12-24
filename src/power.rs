@@ -3470,6 +3470,153 @@ fn strip_ada_comments(line: &str) -> String {
     line.to_string()
 }
 
+/// Strip `;` line comments and nested `#| ... |#` block comments
+/// from a Lisp-family line (Common Lisp / Emacs Lisp / Scheme /
+/// Racket / Clojure), keeping `;` inside strings (which may span
+/// lines; `in_string` carries that state, body verbatim), char
+/// literals (`#\;`, Clojure `\;`), `|bar symbols|` and Clojure
+/// regex literals (`#"..."`). Clojure has no `#| |#` blocks or
+/// bar symbols. Removing a block must not glue tokens together.
+/// Anything unterminated keeps the rest of the line.
+fn strip_lisp_comments(
+    line: &str,
+    block_depth: &mut usize,
+    in_string: &mut bool,
+    clojure: bool,
+) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<char> = Vec::new();
+    let mut i = 0;
+    let mut skip_spaces = false;
+    if *in_string {
+        // String body is content verbatim until the closing quote.
+        while i < chars.len() {
+            out.push(chars[i]);
+            if chars[i] == '\\' && i + 1 < chars.len() {
+                out.push(chars[i + 1]);
+                i += 2;
+            } else if chars[i] == '"' {
+                *in_string = false;
+                i += 1;
+                break;
+            } else {
+                i += 1;
+            }
+        }
+        if *in_string {
+            return out.iter().collect();
+        }
+    }
+    while i < chars.len() {
+        if *block_depth > 0 {
+            if chars[i] == '#' && chars.get(i + 1) == Some(&'|') {
+                *block_depth += 1;
+                i += 2;
+            } else if chars[i] == '|' && chars.get(i + 1) == Some(&'#') {
+                *block_depth -= 1;
+                i += 2;
+                if *block_depth == 0 {
+                    if out.iter().all(|c| c.is_whitespace()) {
+                        // Block led the line: keep any indent, but
+                        // not the space after the block.
+                        skip_spaces = true;
+                    } else if out.last().is_some_and(|c| !c.is_whitespace())
+                        && chars.get(i).is_some_and(|c| !c.is_whitespace())
+                    {
+                        out.push(' ');
+                    }
+                }
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if skip_spaces {
+            if chars[i].is_whitespace() {
+                i += 1;
+                continue;
+            }
+            skip_spaces = false;
+        }
+        match chars[i] {
+            ';' => break,
+            '"' => {
+                out.push('"');
+                i += 1;
+                let mut closed = false;
+                while i < chars.len() {
+                    out.push(chars[i]);
+                    if chars[i] == '\\' && i + 1 < chars.len() {
+                        out.push(chars[i + 1]);
+                        i += 2;
+                    } else if chars[i] == '"' {
+                        i += 1;
+                        closed = true;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+                if !closed {
+                    *in_string = true;
+                }
+            }
+            '#' if !clojure && chars.get(i + 1) == Some(&'|') => {
+                *block_depth = 1;
+                i += 2;
+            }
+            '#' if !clojure && chars.get(i + 1) == Some(&'\\') => {
+                // Char literal: #\; #\space #\a — the char and
+                // any name after it are content, never a comment.
+                out.extend_from_slice(&chars[i..(i + 2).min(chars.len())]);
+                i += 2;
+                if i < chars.len() {
+                    out.push(chars[i]);
+                    i += 1;
+                    while i < chars.len() && chars[i].is_alphanumeric() {
+                        out.push(chars[i]);
+                        i += 1;
+                    }
+                }
+            }
+            '\\' if clojure => {
+                // Clojure char literal: \; \space \u0041.
+                out.push('\\');
+                i += 1;
+                if i < chars.len() {
+                    out.push(chars[i]);
+                    i += 1;
+                    while i < chars.len() && chars[i].is_alphanumeric() {
+                        out.push(chars[i]);
+                        i += 1;
+                    }
+                }
+            }
+            '|' if !clojure => {
+                out.push('|');
+                i += 1;
+                while i < chars.len() {
+                    out.push(chars[i]);
+                    if chars[i] == '\\' && i + 1 < chars.len() {
+                        out.push(chars[i + 1]);
+                        i += 2;
+                    } else if chars[i] == '|' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out.iter().collect::<String>().trim_end().to_string()
+}
+
 /// Code-aware minification preserving semantics: strips comments
 /// (string-aware for //, /* */, trailing #, markup `<!-- -->` and OCaml `(* *)`;
 /// JS regex literals, Rust raw strings, PHP heredocs, CSS
@@ -3644,6 +3791,20 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     // Ada: `--` line comments only (no block comments, no `//`);
     // `--` inside strings/char literals is content.
     let ada_lang = matches!(lang_lower.as_str(), "ada" | "adb" | "ads");
+    // Lisp family: `;` line comments and nested `#| ... |#`
+    // blocks (not Clojure); strings span lines verbatim, `;`
+    // inside strings/char literals/bar symbols is content.
+    let clojure_lang = matches!(
+        lang_lower.as_str(),
+        "clojure" | "clj" | "cljs" | "cljc" | "edn"
+    );
+    let lisp_lang = clojure_lang
+        || matches!(
+            lang_lower.as_str(),
+            "lisp" | "common-lisp" | "emacs-lisp" | "el" | "scheme" | "scm" | "racket" | "rkt"
+        );
+    let mut lisp_block = 0usize;
+    let mut lisp_string = false;
     let mut ps_block = false;
     let mut ps_here: Option<char> = None;
     // Perl: POD blocks (`=head1` ... `=cut`) are documentation,
@@ -3823,6 +3984,28 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 continue;
             }
             let stripped = strip_ada_comments(line);
+            if stripped.trim().is_empty() {
+                continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if lisp_lang {
+            if lisp_string {
+                let stripped =
+                    strip_lisp_comments(raw, &mut lisp_block, &mut lisp_string, clojure_lang);
+                out_lines.push(stripped);
+                continue;
+            }
+            if lisp_block == 0 && line.trim_start().starts_with("#!") {
+                out_lines.push(line.to_string());
+                continue;
+            }
+            if line.trim().is_empty() && lisp_block == 0 {
+                continue;
+            }
+            let stripped =
+                strip_lisp_comments(line, &mut lisp_block, &mut lisp_string, clojure_lang);
             if stripped.trim().is_empty() {
                 continue;
             }
@@ -7507,6 +7690,24 @@ mod tests {
         assert_eq!(
             minify_code(ada, "ada"),
             "S : String := \"keep -- this \"\"q\"\"\";\nC : Character := '-';\nQ : Character := ''';\nX : Integer := A - -1;\nN : Integer := Arr'Length;\nT : Integer := Integer'(42);\n"
+        );
+    }
+
+    #[test]
+    fn minify_lisp_semicolon_comments_keep_strings_and_chars() {
+        // Lisp `;` comments were kept (unknown language). `;`
+        // inside strings (incl. multi-line bodies), char literals
+        // and bar symbols is content; `#| |#` blocks nest and
+        // removing one must not glue tokens together.
+        let scm = "; comment\n(define s \"keep ; this\") ; tail\n(define c #\\;) ; tail\n(define sym '|keep ; this|) ; tail\n#| outer #| inner |# still |# (define y 1) ; tail\n(define z (list a#|x|#b))\n(define m \"line one\n\n  keep ; spaces\") ; tail\n";
+        assert_eq!(
+            minify_code(scm, "scheme"),
+            "(define s \"keep ; this\")\n(define c #\\;)\n(define sym '|keep ; this|)\n(define y 1)\n(define z (list a b))\n(define m \"line one\n\n  keep ; spaces\")\n"
+        );
+        let clj = "; comment\n(def s \"keep ; this\") ; tail\n(def c \\;) ; tail\n(def r #\"a;b\") ; tail\n";
+        assert_eq!(
+            minify_code(clj, "clojure"),
+            "(def s \"keep ; this\")\n(def c \\;)\n(def r #\"a;b\")\n"
         );
     }
 

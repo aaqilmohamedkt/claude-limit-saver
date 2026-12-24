@@ -1369,3 +1369,21 @@ fn code_ada_dash_comments() {
         "S : String := \"keep -- this\";\nC : Character := '-';\n"
     );
 }
+
+#[test]
+fn code_lisp_semicolon_comments() {
+    // .scm infers scheme: `;` comments are dropped string-aware.
+    let path = std::env::temp_dir().join("clsaver-lisp-test.scm");
+    std::fs::write(
+        &path,
+        "; comment\n(define s \"keep ; this\") ; tail\n(define c #\\;)\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "(define s \"keep ; this\")\n(define c #\\;)\n"
+    );
+}
