@@ -1568,3 +1568,22 @@ fn code_tex_percent_comments_inferred_from_extension() {
         "Hello 50\\% off\n\nNew para.\n"
     );
 }
+
+#[test]
+fn code_apl_comments_inferred_from_extension() {
+    // .apl infers APL: `⍝` comments dropped, markers in
+    // '...' character vectors kept.
+    let path = std::env::temp_dir().join("clsaver-apl-test.apl");
+    std::fs::write(
+        &path,
+        "⍝ header\navg←{(+/⍵)÷≢⍵} ⍝ mean\ns←'keep ⍝ this' ⍝ tail\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "avg←{(+/⍵)÷≢⍵}\ns←'keep ⍝ this'\n"
+    );
+}

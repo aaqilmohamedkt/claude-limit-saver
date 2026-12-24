@@ -4238,6 +4238,41 @@ fn strip_smalltalk_comments(line: &str, in_comment: &mut bool, in_string: &mut b
     out.iter().collect::<String>().trim_end().to_string()
 }
 
+/// Strip APL `⍝` line comments from one line, keeping `⍝`
+/// inside `'...'` character vectors (`''` is an escaped
+/// quote). An unterminated string keeps the rest of the line.
+fn strip_apl_comments(line: &str) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<char> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '⍝' => break,
+            '\'' => {
+                out.push(chars[i]);
+                i += 1;
+                while i < chars.len() {
+                    out.push(chars[i]);
+                    i += 1;
+                    if chars[i - 1] == '\'' {
+                        if chars.get(i) == Some(&'\'') {
+                            out.push('\'');
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out.iter().collect::<String>().trim_end().to_string()
+}
+
 /// Strip Forth comments from one line: a standalone `\` token
 /// comments out the rest of the line and a standalone `(`
 /// token starts a comment ending at the next `)` (which may be
@@ -5043,6 +5078,8 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     // markers in ." / S" strings and CHAR literals are content.
     let forth_lang = matches!(lang_lower.as_str(), "forth" | "fth" | "4th" | "frt");
     let mut forth_comment = false;
+    // APL: `⍝` line comments; markers in '...' vectors are content.
+    let apl_lang = matches!(lang_lower.as_str(), "apl" | "dyalog");
     let mut ps_block = false;
     let mut ps_here: Option<char> = None;
     // Perl: POD blocks (`=head1` ... `=cut`) are documentation,
@@ -5281,6 +5318,17 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 continue;
             }
             let stripped = strip_forth_comments(line, &mut forth_comment);
+            if stripped.trim().is_empty() {
+                continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if apl_lang {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let stripped = strip_apl_comments(line);
             if stripped.trim().is_empty() {
                 continue;
             }
@@ -9269,6 +9317,19 @@ mod tests {
         assert_eq!(
             minify_code(fth, "forth"),
             ": SQUARE DUP * ;\n: GREET .\" keep \\ ( this ) \" ;\n: PATH S\\\" a \\\" \\\\ b\" TYPE ;\nCHAR ( EMIT [CHAR] \\ EMIT ' ( DROP\n: X\n1 ;\n(foo) BAR a\\b\n"
+        );
+    }
+
+    #[test]
+    fn minify_apl_lamp_comments_keep_strings() {
+        // APL was an unknown language, so `⍝` comments were
+        // kept whole. Markers in '...' vectors ('' escaped
+        // quote) are content; glued `⍝` still starts a comment.
+        let apl =
+            "⍝ header\navg←{(+/⍵)÷≢⍵} ⍝ mean\ns←'keep ⍝ this' ⍝ tail\nt←'it''s ⍝ ok'\nx←1⍝glued\n";
+        assert_eq!(
+            minify_code(apl, "apl"),
+            "avg←{(+/⍵)÷≢⍵}\ns←'keep ⍝ this'\nt←'it''s ⍝ ok'\nx←1\n"
         );
     }
 
