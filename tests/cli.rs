@@ -1884,3 +1884,22 @@ fn code_turing_comments_inferred_from_extension() {
         "var x : int := 5\nput \"100% sure\"\n"
     );
 }
+
+#[test]
+fn code_factor_comments_inferred_from_extension() {
+    // .factor infers Factor: `!` comments dropped, markers
+    // in strings kept.
+    let path = std::env::temp_dir().join("clsaver-factor-test.factor");
+    std::fs::write(
+        &path,
+        "! header\n: sq ( x -- y ) dup * ; ! square\n\"keep ! this\" print\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        ": sq ( x -- y ) dup * ;\n\"keep ! this\" print\n"
+    );
+}

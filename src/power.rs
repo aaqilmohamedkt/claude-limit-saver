@@ -4831,6 +4831,100 @@ fn strip_wirth_comments(line: &str, depth: &mut usize) -> String {
 /// never an operator. Removing a block does not glue
 /// tokens together. An unterminated string keeps the
 /// rest of the line.
+/// Strip a Factor `!` line comment. The `!` must be a
+/// standalone token (start of line or after whitespace,
+/// followed by whitespace or end of line), so words like
+/// `set!` stay code; a leading `#!` shebang line is a
+/// comment too. Markers inside `"..."` strings (backslash
+/// escapes), `"""..."""` multiline strings (`triple`
+/// carries that state) and `CHAR: !` character literals
+/// are content. An unterminated string keeps the rest.
+fn strip_factor_comments(line: &str, triple: &mut bool) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<char> = Vec::new();
+    let mut i = 0;
+    if *triple {
+        // Verbatim until the closing `"""`, then scan on.
+        while i < chars.len() {
+            if chars[i..].starts_with(&['"', '"', '"']) {
+                out.extend_from_slice(&chars[i..i + 3]);
+                i += 3;
+                *triple = false;
+                break;
+            }
+            out.push(chars[i]);
+            i += 1;
+        }
+        if *triple {
+            return out.iter().collect();
+        }
+    }
+    // A `#!` shebang as the first token comments the line.
+    let first = chars.iter().position(|c| !c.is_whitespace());
+    if first.is_some_and(|f| chars[f..].starts_with(&['#', '!'])) {
+        return String::new();
+    }
+    while i < chars.len() {
+        let at_token = i == 0 || chars[i - 1].is_whitespace();
+        if at_token && chars[i] == '!' && chars.get(i + 1).is_none_or(|c| c.is_whitespace()) {
+            break;
+        }
+        if at_token
+            && chars[i..].starts_with(&['C', 'H', 'A', 'R', ':'])
+            && chars.get(i + 5).is_some_and(|c| c.is_whitespace())
+        {
+            // `CHAR: !` is a character literal, not a comment:
+            // copy the word, the gap and the next token whole.
+            let mut j = i + 5;
+            while j < chars.len() && chars[j].is_whitespace() {
+                j += 1;
+            }
+            while j < chars.len() && !chars[j].is_whitespace() {
+                j += 1;
+            }
+            out.extend_from_slice(&chars[i..j]);
+            i = j;
+            continue;
+        }
+        if chars[i] == '"' {
+            if chars[i..].starts_with(&['"', '"', '"']) {
+                // Multiline string: keep to its closing `"""`
+                // on this line, else carry the state over.
+                match (i + 3..chars.len().saturating_sub(2))
+                    .find(|&k| chars[k..].starts_with(&['"', '"', '"']))
+                {
+                    Some(k) => {
+                        out.extend_from_slice(&chars[i..k + 3]);
+                        i = k + 3;
+                    }
+                    None => {
+                        out.extend_from_slice(&chars[i..]);
+                        *triple = true;
+                        i = chars.len();
+                    }
+                }
+                continue;
+            }
+            out.push('"');
+            i += 1;
+            while i < chars.len() {
+                out.push(chars[i]);
+                i += 1;
+                if chars[i - 1] == '\\' && i < chars.len() {
+                    out.push(chars[i]);
+                    i += 1;
+                } else if chars[i - 1] == '"' {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out.iter().collect::<String>().trim_end().to_string()
+}
+
 fn strip_turing_comments(line: &str, block: &mut bool) -> String {
     let chars: Vec<char> = line.chars().collect();
     let mut out: Vec<char> = Vec::new();
@@ -6420,6 +6514,11 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     // `--lang turing` for those files.
     let turing_lang = matches!(lang_lower.as_str(), "turing" | "turingplus");
     let mut turing_block = false;
+    // Factor: standalone `!` line comments (and a leading
+    // `#!` shebang); markers in strings, multiline strings
+    // and `CHAR:` literals are content, `set!` stays code.
+    let factor_lang = lang_lower == "factor";
+    let mut factor_triple = false;
     let mut q_block = false;
     // SAS: `* ... ;` / `%* ... ;` statement and `/* ... */`
     // block comments; markers in strings and DATALINES data
@@ -6850,6 +6949,18 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             }
             let stripped = strip_turing_comments(line, &mut turing_block);
             if stripped.trim().is_empty() {
+                continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if factor_lang {
+            if line.trim().is_empty() && !factor_triple {
+                continue;
+            }
+            let was_triple = factor_triple;
+            let stripped = strip_factor_comments(line, &mut factor_triple);
+            if stripped.trim().is_empty() && !was_triple {
                 continue;
             }
             out_lines.push(stripped);
@@ -11089,6 +11200,20 @@ mod tests {
         assert_eq!(
             minify_code(sim, "simula"),
             "begin\n integer x;\n x := 1; OutText(\"keep comment ! this;\"); c := '!'; commentvar := commentx + 1\nend\n"
+        );
+    }
+
+    #[test]
+    fn minify_factor_bang_comments_keep_strings() {
+        // Factor was an unknown language, so `!` comments
+        // were kept. Standalone `!` and a leading `#!`
+        // shebang strip, while markers in strings,
+        // multiline strings and `CHAR:` literals are
+        // content and words like `set!` stay code.
+        let f = "#!/usr/bin/env factor\n! header\nUSE: math ; ! imports\n: sq ( x -- y ) dup * ; ! square\n\"keep ! this \\\"q\\\"\" print CHAR: ! emit set! \n\"\"\"multi ! keep\nline ! keep\"\"\" print ! tail\n";
+        assert_eq!(
+            minify_code(f, "factor"),
+            "USE: math ;\n: sq ( x -- y ) dup * ;\n\"keep ! this \\\"q\\\"\" print CHAR: ! emit set!\n\"\"\"multi ! keep\nline ! keep\"\"\" print\n"
         );
     }
 
