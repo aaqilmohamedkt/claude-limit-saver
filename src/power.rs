@@ -5235,6 +5235,136 @@ fn strip_newspeak_comments(line: &str, block: &mut usize, in_string: &mut bool) 
     }
 }
 
+/// Strip Agda comments: `--` line comments and nested
+/// `{- ... -}` block comments (may span lines). A `--`
+/// only starts a comment at a token boundary (start of
+/// line or after whitespace) when followed by whitespace,
+/// another `-` (separator lines) or end of line, so
+/// operators/names like `-->`, `_--_` and `--comment`
+/// stay code. `{-# ... #-}` pragmas are compiler input
+/// and kept verbatim (may span lines); markers inside
+/// `"..."` strings (backslash escapes, may span lines)
+/// and `'x'` character literals are content, and a `'`
+/// glued to a name (`x'`) is part of the name.
+fn strip_agda_comments(
+    line: &str,
+    block: &mut usize,
+    in_string: &mut bool,
+    in_pragma: &mut bool,
+) -> String {
+    let started_block = *block > 0;
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<char> = Vec::new();
+    let mut i = 0;
+    let mut block_before_code = false;
+    while i < chars.len() {
+        if *in_pragma {
+            if chars[i..].starts_with(&['#', '-', '}']) {
+                out.extend(['#', '-', '}']);
+                i += 3;
+                *in_pragma = false;
+            } else {
+                out.push(chars[i]);
+                i += 1;
+            }
+            continue;
+        }
+        if *block > 0 {
+            if chars[i..].starts_with(&['{', '-']) {
+                *block += 1;
+                i += 2;
+            } else if chars[i..].starts_with(&['-', '}']) {
+                *block -= 1;
+                i += 2;
+                if *block == 0
+                    && out.last().is_some_and(|c| !c.is_whitespace())
+                    && chars.get(i).is_some_and(|c| !c.is_whitespace())
+                {
+                    out.push(' ');
+                }
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if *in_string {
+            out.push(chars[i]);
+            if chars[i] == '\\' && i + 1 < chars.len() {
+                out.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            if chars[i] == '"' {
+                *in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if chars[i..].starts_with(&['{', '-', '#']) {
+            out.extend(['{', '-', '#']);
+            i += 3;
+            *in_pragma = true;
+            continue;
+        }
+        if chars[i..].starts_with(&['{', '-']) {
+            if out.iter().all(|c| c.is_whitespace()) {
+                block_before_code = true;
+            }
+            *block = 1;
+            i += 2;
+            continue;
+        }
+        if chars[i..].starts_with(&['-', '-'])
+            && (i == 0 || chars[i - 1].is_whitespace())
+            && chars
+                .get(i + 2)
+                .is_none_or(|c| c.is_whitespace() || *c == '-')
+        {
+            break;
+        }
+        if chars[i] == '"' {
+            out.push('"');
+            i += 1;
+            *in_string = true;
+            continue;
+        }
+        if chars[i] == '\''
+            && out
+                .last()
+                .is_none_or(|c| !(c.is_alphanumeric() || *c == '_' || *c == '\''))
+        {
+            // Character literal `'x'` / `'\n'`; a prime glued
+            // to a name (`x'`) never reaches here.
+            let close = if chars.get(i + 1) == Some(&'\\') {
+                (i + 2..usize::min(i + 12, chars.len()))
+                    .find(|&j| chars[j] == '\'' && !chars[j - 1].is_whitespace())
+            } else if chars.get(i + 2) == Some(&'\'') && chars.get(i + 1) != Some(&'\'') {
+                Some(i + 2)
+            } else {
+                None
+            };
+            if let Some(close) = close {
+                out.extend(&chars[i..=close]);
+                i = close + 1;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    let text: String = out.iter().collect();
+    if started_block && !*in_string && !*in_pragma {
+        text.trim().to_string()
+    } else if block_before_code && !*in_string && !*in_pragma && !text.trim().is_empty() {
+        // `{- c -} y = 1`: keep the line's own indent,
+        // not the space that followed the comment.
+        let indent: String = line.chars().take_while(|c| c.is_whitespace()).collect();
+        format!("{}{}", indent, text.trim_start())
+    } else {
+        text.trim_end().to_string()
+    }
+}
+
 /// Strip a Rebol/Red `;` line comment. Markers inside
 /// `"..."` strings and `#"c"` character literals (`^`
 /// escapes the next character, so `^"` does not end a
@@ -6937,6 +7067,12 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     let newspeak_lang = lang_lower == "newspeak";
     let mut newspeak_block = 0usize;
     let mut newspeak_string = false;
+    // Agda: `--` line and nested `{- ... -}` comments;
+    // pragmas, strings and char literals are content.
+    let agda_lang = lang_lower == "agda";
+    let mut agda_block = 0usize;
+    let mut agda_string = false;
+    let mut agda_pragma = false;
     let mut q_block = false;
     // SAS: `* ... ;` / `%* ... ;` statement and `/* ... */`
     // block comments; markers in strings and DATALINES data
@@ -7426,6 +7562,19 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             let was_string = newspeak_string;
             let stripped = strip_newspeak_comments(line, &mut newspeak_block, &mut newspeak_string);
             if stripped.trim().is_empty() && !was_string {
+                continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if agda_lang {
+            if line.trim().is_empty() && !agda_string && !agda_pragma {
+                continue;
+            }
+            let was_verbatim = agda_string || agda_pragma;
+            let stripped =
+                strip_agda_comments(line, &mut agda_block, &mut agda_string, &mut agda_pragma);
+            if stripped.trim().is_empty() && !was_verbatim {
                 continue;
             }
             out_lines.push(stripped);
@@ -11700,6 +11849,22 @@ mod tests {
         assert_eq!(
             minify_code(code, "newspeak"),
             "class Foo = (\n  x ::= 'keep (* this *) it''s'.\n  y ::= $* z ::= #'sym (* keep *)' w ::= a b.\n  s ::= 'multi\n\nline (* keep *)'.\n)\n"
+        );
+    }
+
+    #[test]
+    fn minify_agda_comments_keep_pragmas_strings_and_operators() {
+        // Agda was an unknown language, so `--` and
+        // `{- ... -}` comments were kept. They strip
+        // (nested, multi-line), while `{-# ... #-}`
+        // pragmas, markers in strings/char literals,
+        // name primes (`x'`) and operators like `-->`
+        // and `_--_` are content, and removing a block
+        // comment must not glue tokens.
+        let code = "{-# OPTIONS --guardedness #-}\n-- header\n----------------------------------------\nmodule Foo where -- trailing\nx' : Char\nx' = '-' -- dash char\ns = \"-- keep {- keep -} \\\"q\\\"\" -- tail\n{- block\n{- nested -} still -}\ny = a{-tight-}b\nz = {! hole !}\nw = a --> b\n_--_ : Nat\n";
+        assert_eq!(
+            minify_code(code, "agda"),
+            "{-# OPTIONS --guardedness #-}\nmodule Foo where\nx' : Char\nx' = '-'\ns = \"-- keep {- keep -} \\\"q\\\"\"\ny = a b\nz = {! hole !}\nw = a --> b\n_--_ : Nat\n"
         );
     }
 
