@@ -492,6 +492,108 @@ fn python_string_end(
     chars.len()
 }
 
+/// Strip Julia comments from one line: `#` line comments and
+/// nested `#= ... =#` block comments (`depth` carries across
+/// lines), keeping `#=`/`=#` inside strings and `"""..."""`
+/// bodies (`triple` state). A removed block leaves a space so
+/// tokens either side are not glued together.
+fn strip_julia_comments(
+    line: &str,
+    depth: &mut usize,
+    triple: &mut Option<(char, bool)>,
+) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = String::new();
+    let mut quote: Option<char> = None;
+    let mut skip_ws = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if skip_ws && c.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        skip_ws = false;
+        if *depth > 0 {
+            if c == '#' && chars.get(i + 1) == Some(&'=') {
+                *depth += 1;
+                i += 2;
+            } else if c == '=' && chars.get(i + 1) == Some(&'#') {
+                *depth -= 1;
+                i += 2;
+                if *depth == 0 {
+                    if out.trim().is_empty() {
+                        out.clear();
+                        skip_ws = true;
+                    } else {
+                        out.push(' ');
+                    }
+                }
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if triple.is_some() {
+            if c == '\\' {
+                out.push(c);
+                if let Some(n) = chars.get(i + 1) {
+                    out.push(*n);
+                }
+                i += 2;
+                continue;
+            }
+            if c == '"' && chars.get(i + 1) == Some(&'"') && chars.get(i + 2) == Some(&'"') {
+                *triple = None;
+                out.push_str("\"\"\"");
+                i += 3;
+                continue;
+            }
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if let Some(q) = quote {
+            out.push(c);
+            if c == '\\' {
+                if let Some(n) = chars.get(i + 1) {
+                    out.push(*n);
+                }
+                i += 2;
+                continue;
+            }
+            if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '"' && chars.get(i + 1) == Some(&'"') && chars.get(i + 2) == Some(&'"') {
+            *triple = Some(('"', false));
+            out.push_str("\"\"\"");
+            i += 3;
+            continue;
+        }
+        if c == '"' || c == '\'' {
+            quote = Some(c);
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if c == '#' {
+            if chars.get(i + 1) == Some(&'=') {
+                *depth = 1;
+                i += 2;
+                continue;
+            }
+            break;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out.trim_end().to_string()
+}
+
 /// Strip a trailing `#` comment from a hash-language line, keeping
 /// `#` inside quotes and `#` glued to a word (URL fragments, shell
 /// `${var#pat}`). `triple` carries Python/Julia `"""`/`'''` state
@@ -2168,6 +2270,8 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     // `__END__` line is the DATA section, kept verbatim.
     let ruby_lang = matches!(lang_lower.as_str(), "ruby" | "rb");
     let mut in_ruby_block = false;
+    let julia_lang = lang_lower == "julia";
+    let mut julia_depth = 0usize;
     let mut in_ruby_data = false;
     let mut ruby_heredocs: Vec<String> = Vec::new();
     // Lua long bracket state: (is_comment, `=` level). Long strings
@@ -2274,6 +2378,25 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                     out_lines.push(line.to_string());
                     continue;
                 }
+            }
+            if julia_lang {
+                if julia_depth == 0
+                    && in_triple_quote.is_none()
+                    && line.trim_start().starts_with("#!")
+                {
+                    out_lines.push(line.to_string());
+                    continue;
+                }
+                if line.trim().is_empty() && in_triple_quote.is_none() {
+                    continue;
+                }
+                let was_in_triple = in_triple_quote.is_some();
+                let stripped = strip_julia_comments(line, &mut julia_depth, &mut in_triple_quote);
+                if stripped.trim().is_empty() && !was_in_triple {
+                    continue;
+                }
+                out_lines.push(stripped);
+                continue;
             }
             if in_triple_quote.is_none()
                 && line.trim_start().starts_with('#')
@@ -5698,6 +5821,21 @@ mod tests {
         assert_eq!(
             minify_code(rb, "ruby"),
             "x = 1\ny = arr << item\nz = a<<~flags\ns = \"<<~SQL\"\nq = <<~SQL\n  SELECT  * -- keep\n\n  WHERE a = '#x'\n  SQL\nt = <<-'text'\nkeep  #  this\ntext\nputs q\n__END__\ndata  # keep\n\nmore\n"
+        );
+    }
+
+    #[test]
+    fn minify_julia_nested_block_comments() {
+        // Julia `#= ... =#` block comments nest; previously the
+        // inner lines leaked as code (`still comment =#` survived)
+        // and a `#` inside one truncated the line. `#=` inside a
+        // string or `"""..."""` body is content, code after a
+        // closing `=#` on the same line is kept, and tokens either
+        // side of a removed block are not glued together.
+        let jl = "x = 1 #= outer\n#= inner =#\nstill comment =# y = 2 # tail\nz = \"#= keep\" # real\nw = a#=c=#b\ns = \"\"\"body #= keep\n\n=# keep\"\"\" # tail\n# full line\nv = 3# glued comment\n";
+        assert_eq!(
+            minify_code(jl, "julia"),
+            "x = 1\ny = 2\nz = \"#= keep\"\nw = a b\ns = \"\"\"body #= keep\n\n=# keep\"\"\"\nv = 3\n"
         );
     }
 

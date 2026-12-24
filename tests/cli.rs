@@ -1200,3 +1200,22 @@ fn code_ruby_block_comment_heredoc_and_data() {
         "x = 1\ns = <<~SQL\n  SELECT  * -- keep\n\n  WHERE a = '#x'\nSQL\nputs s\n__END__\ndata  # keep\n\nmore\n"
     );
 }
+
+#[test]
+fn code_julia_nested_block_comments() {
+    // .jl infers julia: nested #= ... =# block comments are
+    // dropped whole, #= inside a string is kept.
+    let path = std::env::temp_dir().join("clsaver-julia-test.jl");
+    std::fs::write(
+        &path,
+        "x = 1 #= outer\n#= inner =#\nstill comment =# y = 2 # tail\nz = \"#= keep\" # real\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "x = 1\ny = 2\nz = \"#= keep\"\n"
+    );
+}
