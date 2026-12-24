@@ -1424,3 +1424,18 @@ fn code_fortran_bang_comments() {
         "program demo\n  print *, \"keep ! this\"\nend program demo\n"
     );
 }
+
+#[test]
+fn code_matlab_percent_comments() {
+    // --lang matlab: % comments are dropped string-aware (.m is
+    // not inferred, it is also Objective-C).
+    let out = run(
+        &["code", "--lang", "matlab"],
+        b"% comment\nx = 1; % tail\ns = 'keep % this';\ny = a' % tail\n%{\nblock\n%}\nw = 2;\n",
+    );
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "x = 1;\ns = 'keep % this';\ny = a'\nw = 2;\n"
+    );
+}

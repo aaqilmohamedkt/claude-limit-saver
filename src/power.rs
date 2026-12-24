@@ -3760,6 +3760,68 @@ fn strip_fortran_comments(line: &str) -> String {
     out.iter().collect::<String>().trim_end().to_string()
 }
 
+/// Strip MATLAB `%` comments from a line, keeping `%` inside
+/// `'...'` char vectors and `"..."` strings (doubled quote is an
+/// escaped quote). A `'` after a value (name, number, `)`, `]`,
+/// `}`, `.`) is the transpose operator, not a string opener, so
+/// `x = a' % tail` still drops the comment. Block comments use
+/// `%{` / `%}` alone on their lines (MATLAB's rule) and nest;
+/// `block` tracks the depth across lines.
+fn strip_matlab_comments(line: &str, block: &mut usize) -> String {
+    let trimmed = line.trim();
+    if *block > 0 {
+        if trimmed == "%{" {
+            *block += 1;
+        } else if trimmed == "%}" {
+            *block -= 1;
+        }
+        return String::new();
+    }
+    if trimmed == "%{" {
+        *block = 1;
+        return String::new();
+    }
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<char> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '%' => break,
+            q @ ('\'' | '"') => {
+                let transpose = q == '\''
+                    && out
+                        .iter()
+                        .rev()
+                        .find(|c| !c.is_whitespace())
+                        .is_some_and(|c| {
+                            c.is_alphanumeric() || matches!(c, '_' | ')' | ']' | '}' | '.')
+                        });
+                out.push(q);
+                i += 1;
+                if !transpose {
+                    while i < chars.len() {
+                        out.push(chars[i]);
+                        i += 1;
+                        if chars[i - 1] == q {
+                            if chars.get(i) == Some(&q) {
+                                out.push(q);
+                                i += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out.iter().collect::<String>().trim_end().to_string()
+}
+
 /// Code-aware minification preserving semantics: strips comments
 /// (string-aware for //, /* */, trailing #, markup `<!-- -->` and OCaml `(* *)`;
 /// JS regex literals, Rust raw strings, PHP heredocs, CSS
@@ -3962,6 +4024,12 @@ pub fn minify_code(code: &str, lang: &str) -> String {
         lang_lower.as_str(),
         "fortran" | "f90" | "f95" | "f03" | "f08" | "f18"
     );
+    // MATLAB: `%` comments and `%{ ... %}` block comments;
+    // `%` inside '...'/"..." strings is content and a trailing
+    // `'` can be transpose. `.m` is not inferred (also
+    // Objective-C); use `--lang matlab`.
+    let matlab_lang = lang_lower == "matlab";
+    let mut matlab_block = 0usize;
     let mut ps_block = false;
     let mut ps_here: Option<char> = None;
     // Perl: POD blocks (`=head1` ... `=cut`) are documentation,
@@ -4185,6 +4253,17 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 continue;
             }
             let stripped = strip_fortran_comments(line);
+            if stripped.trim().is_empty() {
+                continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if matlab_lang {
+            if line.trim().is_empty() && matlab_block == 0 {
+                continue;
+            }
+            let stripped = strip_matlab_comments(line, &mut matlab_block);
             if stripped.trim().is_empty() {
                 continue;
             }
@@ -7912,6 +7991,19 @@ mod tests {
         assert_eq!(
             minify_code(f90, "fortran"),
             "program demo\n!$omp parallel do\n  character(len=*) :: s = \"keep ! this\"\n  character(len=*) :: t = 'it''s ! here'\n  logical :: ok = a /= b\nend program demo\n"
+        );
+    }
+
+    #[test]
+    fn minify_matlab_percent_comments_keep_strings_and_transpose() {
+        // MATLAB `%` comments were kept (unknown language).
+        // `%` inside strings (doubled-quote escapes) is content,
+        // a `'` after a value is transpose, and `%{ ... %}`
+        // block comments (alone on their lines) nest.
+        let m = "% comment\nx = 1; % tail\ns = 'keep % this'; % tail\nt = \"keep % too\";\nu = 'it''s % here';\ny = a' % tail\nz = b.'; % tail\n%{\nblock % gone\n%{\nnested\n%}\nstill gone\n%}\nw = 2;\n";
+        assert_eq!(
+            minify_code(m, "matlab"),
+            "x = 1;\ns = 'keep % this';\nt = \"keep % too\";\nu = 'it''s % here';\ny = a'\nz = b.';\nw = 2;\n"
         );
     }
 
