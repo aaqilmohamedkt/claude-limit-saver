@@ -477,6 +477,7 @@ fn lang_of(args: &[String], text: &str) -> String {
             "apl" | "dyalog" => Some("apl"),
             "ijs" | "ijt" => Some("j"),
             "bqn" => Some("bqn"),
+            "q" => Some("q"),
             "sas" => Some("sas"),
             "do" | "ado" | "mata" => Some("stata"),
             "jl" => Some("julia"),

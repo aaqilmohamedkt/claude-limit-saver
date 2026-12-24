@@ -1623,6 +1623,25 @@ fn code_bqn_comments_inferred_from_extension() {
 }
 
 #[test]
+fn code_q_comments_inferred_from_extension() {
+    // .q infers q: `/` comments after a blank dropped,
+    // glued over iterator and string markers kept.
+    let path = std::env::temp_dir().join("clsaver-q-test.q");
+    std::fs::write(
+        &path,
+        "/ header\nx:1 2 3 / trailing\nt:\"keep / this\" / tail\nu:+/x\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "x:1 2 3\nt:\"keep / this\"\nu:+/x\n"
+    );
+}
+
+#[test]
 fn code_apl_comments_inferred_from_extension() {
     // .apl infers APL: `⍝` comments dropped, markers in
     // '...' character vectors kept.

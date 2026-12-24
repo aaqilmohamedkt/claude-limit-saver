@@ -4369,6 +4369,43 @@ fn strip_bqn_comments(line: &str) -> String {
     out.iter().collect::<String>().trim_end().to_string()
 }
 
+/// Strip a q (kdb+) `/` line comment. A `/` only starts a
+/// comment when preceded by a blank or at line start;
+/// glued to a value it is the over iterator (`+/x`,
+/// `f/:x`) and inside a file symbol (`` `:a/b ``) it is a
+/// path separator, so those stay. Markers inside
+/// `"..."` strings (backslash escapes) are content. An
+/// unterminated string keeps the rest of the line.
+fn strip_q_comments(line: &str) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<char> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '/' if i == 0 || chars[i - 1].is_whitespace() => break,
+            '"' => {
+                out.push(chars[i]);
+                i += 1;
+                while i < chars.len() {
+                    out.push(chars[i]);
+                    i += 1;
+                    if chars[i - 1] == '\\' && i < chars.len() {
+                        out.push(chars[i]);
+                        i += 1;
+                    } else if chars[i - 1] == '"' {
+                        break;
+                    }
+                }
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out.iter().collect::<String>().trim_end().to_string()
+}
+
 /// SAS scanning state carried across lines.
 #[derive(Default)]
 struct SasState {
@@ -5527,6 +5564,11 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     // BQN: `#` line comments; markers in "..." strings and
     // 'x' character literals are content.
     let bqn_lang = lang_lower == "bqn";
+    // q (kdb+): `/` comments only after a blank (glued `/`
+    // is the over iterator); a lone `/` ... lone `\` pair
+    // is a block comment.
+    let q_lang = matches!(lang_lower.as_str(), "q" | "kdb" | "kdb+" | "k");
+    let mut q_block = false;
     // SAS: `* ... ;` / `%* ... ;` statement and `/* ... */`
     // block comments; markers in strings and DATALINES data
     // are content, `*` elsewhere is multiplication.
@@ -5833,6 +5875,28 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 continue;
             }
             let stripped = strip_bqn_comments(line);
+            if stripped.trim().is_empty() {
+                continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if q_lang {
+            if q_block {
+                // Block comment body, until a lone `\`.
+                if line == "\\" {
+                    q_block = false;
+                }
+                continue;
+            }
+            if line == "/" {
+                q_block = true;
+                continue;
+            }
+            if line.trim().is_empty() {
+                continue;
+            }
+            let stripped = strip_q_comments(line);
             if stripped.trim().is_empty() {
                 continue;
             }
@@ -9917,6 +9981,21 @@ mod tests {
         assert_eq!(
             minify_code(bqn, "bqn"),
             "Avg ← {(+´𝕩)÷≠𝕩}\ns ← \"keep # this\"\nt ← \"a \"\"#\"\" b\"\nc ← '#'\nq ← '''\ne ← \"\"\nx ← 1\n"
+        );
+    }
+
+    #[test]
+    fn minify_q_slash_comments_keep_iterators_and_strings() {
+        // q was an unknown language, so `/` comments were
+        // kept. A `/` after a blank (or at line start) is a
+        // comment; glued it is the over iterator (`+/x`,
+        // `f/:x`) or a file-symbol path, and markers in
+        // strings are content. A lone `/` ... lone `\`
+        // pair is a block comment.
+        let q = "/ header\nx:1 2 3 / trailing\ns:sum x / total\nt:\"keep / this\" / tail\nu:+/x\nv:{x+1}/:y\nf:`:data/trade\nw:\"a \\\" / b\" / tail\n/\nblock / words\n\\\ny:2 / done\n";
+        assert_eq!(
+            minify_code(q, "q"),
+            "x:1 2 3\ns:sum x\nt:\"keep / this\"\nu:+/x\nv:{x+1}/:y\nf:`:data/trade\nw:\"a \\\" / b\"\ny:2\n"
         );
     }
 

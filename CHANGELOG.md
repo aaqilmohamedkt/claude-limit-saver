@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- `clsaver code` now handles q/kdb+ (`.q` infers its language): `/` line comments and lone-`/` … lone-`\` block comments are stripped string-aware (previously they were kept, so commented q saved nothing) while a glued `/` stays as the over iterator (`+/x`, `f/:x`) or file-symbol path (`` `:a/b ``) and `/` inside `"..."` strings is kept.
 - `clsaver code` now handles BQN (`.bqn` infers its language): `#` line comments are stripped string-aware (previously they were kept, so commented BQN saved nothing) while `#` inside `"..."` strings (`""` is an escaped quote, `""` alone is the empty string) and `'x'` character literals (`'#'`) is kept, including glued comments.
 - `clsaver code` now handles J (`.ijs`/`.ijt` infer their language): `NB.` line comments are stripped string-aware (previously they were kept, so commented J saved nothing) while `NB.` inside `'...'` strings (`''` is an escaped quote), names like `aNB`/`NBx`, and literal noun bodies (`0 : 0`, `noun define`, `Note`, `{{)n ... }}`) are kept verbatim.
 - `clsaver code --lang octave` now handles GNU Octave: `%` and `#` line comments and `%{ ... %}` / `#{ ... #}` block comments are stripped string-aware (previously they were kept, so commented Octave saved nothing) while markers inside `'...'` char vectors (doubled quote is an escaped quote) and `"..."` strings (backslash escapes, unlike MATLAB) are kept and a `'` after a value is treated as transpose, not a string opener. `.m` is deliberately not inferred, since it is also MATLAB/Objective-C.
