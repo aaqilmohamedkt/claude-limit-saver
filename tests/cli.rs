@@ -1587,3 +1587,22 @@ fn code_apl_comments_inferred_from_extension() {
         "avg←{(+/⍵)÷≢⍵}\ns←'keep ⍝ this'\n"
     );
 }
+
+#[test]
+fn code_sas_comments_inferred_from_extension() {
+    // .sas infers SAS: `* ... ;` statement comments dropped,
+    // multiplication and markers in strings kept.
+    let path = std::env::temp_dir().join("clsaver-sas-test.sas");
+    std::fs::write(
+        &path,
+        "* header ;\ndata x; z = a * b; * note ;\ntitle \"keep * this ;\";\nrun;\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "data x; z = a * b;\ntitle \"keep * this ;\";\nrun;\n"
+    );
+}

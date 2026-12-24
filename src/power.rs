@@ -4273,6 +4273,137 @@ fn strip_apl_comments(line: &str) -> String {
     out.iter().collect::<String>().trim_end().to_string()
 }
 
+/// SAS scanning state carried across lines.
+#[derive(Default)]
+struct SasState {
+    /// Inside a `/* ... */` block comment.
+    block: bool,
+    /// Inside a `* ... ;` / `%* ... ;` statement comment.
+    stmt_comment: bool,
+    /// Inside a `'...'` / `"..."` string (doubled quote escapes).
+    string: Option<char>,
+    /// Next token starts a statement, so `*` opens a comment
+    /// rather than meaning multiplication.
+    at_start: bool,
+    /// Inside DATALINES/CARDS data: `Some(true)` for the `4`
+    /// forms, whose data ends at a `;;;;` line instead of `;`.
+    data: Option<bool>,
+}
+
+/// Strip SAS comments from one line: `* ... ;` and macro
+/// `%* ... ;` statement comments (only where a statement can
+/// start, so `z = a * b;` and a continuation line starting
+/// with `* b;` keep their multiplication) and `/* ... */`
+/// block comments, both possibly spanning lines. Markers
+/// inside `'...'`/`"...` strings (doubled quote is an escaped
+/// quote, strings may span lines) are content, as is
+/// everything in a DATALINES/CARDS data block. Removing a
+/// comment must not glue tokens together.
+fn strip_sas_comments(line: &str, st: &mut SasState) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<char> = Vec::new();
+    let mut i = 0;
+    let mut skip_spaces = false;
+    while i < chars.len() {
+        let c = chars[i];
+        if st.block {
+            if c == '*' && chars.get(i + 1) == Some(&'/') {
+                st.block = false;
+                i += 2;
+                // Keep tokens either side apart, without doubling
+                // a space that is already there.
+                if out.last().is_some_and(|p| !p.is_whitespace())
+                    && chars.get(i).is_some_and(|n| !n.is_whitespace())
+                {
+                    out.push(' ');
+                }
+                if out.iter().all(|p| p.is_whitespace()) {
+                    out.clear();
+                    skip_spaces = true;
+                }
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if st.stmt_comment {
+            i += 1;
+            if c == ';' {
+                st.stmt_comment = false;
+                st.at_start = true;
+                skip_spaces = true;
+            }
+            continue;
+        }
+        if let Some(q) = st.string {
+            out.push(c);
+            i += 1;
+            if c == q {
+                if chars.get(i) == Some(&q) {
+                    out.push(q);
+                    i += 1;
+                } else {
+                    st.string = None;
+                }
+            }
+            continue;
+        }
+        if skip_spaces && c.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        skip_spaces = false;
+        if c == '/' && chars.get(i + 1) == Some(&'*') {
+            while out.last().is_some_and(|p| p.is_whitespace()) {
+                out.pop();
+            }
+            st.block = true;
+            i += 2;
+            continue;
+        }
+        let macro_comment = c == '%' && chars.get(i + 1) == Some(&'*') && st.at_start;
+        if (c == '*' && st.at_start) || macro_comment {
+            // Drop the space before the comment too, so removing
+            // it leaves no double space behind.
+            while out.last().is_some_and(|p| p.is_whitespace()) {
+                out.pop();
+            }
+            st.stmt_comment = true;
+            i += if macro_comment { 2 } else { 1 };
+            continue;
+        }
+        if c == '\'' || c == '"' {
+            st.string = Some(c);
+            st.at_start = false;
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if c == ';' {
+            // A DATALINES/CARDS statement switches the following
+            // lines to verbatim data.
+            let stmt: String = out.iter().collect();
+            let word = stmt
+                .rsplit(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            match word.as_str() {
+                "datalines" | "cards" => st.data = Some(false),
+                "datalines4" | "cards4" => st.data = Some(true),
+                _ => {}
+            }
+            st.at_start = true;
+        } else if !c.is_whitespace() {
+            st.at_start = false;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out.iter().collect::<String>().trim_end().to_string()
+}
+
 /// Strip Forth comments from one line: a standalone `\` token
 /// comments out the rest of the line and a standalone `(`
 /// token starts a comment ending at the next `)` (which may be
@@ -5080,6 +5211,14 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     let mut forth_comment = false;
     // APL: `⍝` line comments; markers in '...' vectors are content.
     let apl_lang = matches!(lang_lower.as_str(), "apl" | "dyalog");
+    // SAS: `* ... ;` / `%* ... ;` statement and `/* ... */`
+    // block comments; markers in strings and DATALINES data
+    // are content, `*` elsewhere is multiplication.
+    let sas_lang = lang_lower == "sas";
+    let mut sas_state = SasState {
+        at_start: true,
+        ..SasState::default()
+    };
     let mut ps_block = false;
     let mut ps_here: Option<char> = None;
     // Perl: POD blocks (`=head1` ... `=cut`) are documentation,
@@ -5330,6 +5469,28 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             }
             let stripped = strip_apl_comments(line);
             if stripped.trim().is_empty() {
+                continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if sas_lang {
+            if let Some(four) = sas_state.data {
+                // DATALINES/CARDS data is content, blank lines
+                // included, until its terminator line.
+                out_lines.push(raw.to_string());
+                let term = if four { ";;;;" } else { ";" };
+                if line.trim() == term {
+                    sas_state.data = None;
+                    sas_state.at_start = true;
+                }
+                continue;
+            }
+            if line.trim().is_empty() && sas_state.string.is_none() {
+                continue;
+            }
+            let stripped = strip_sas_comments(line, &mut sas_state);
+            if stripped.trim().is_empty() && sas_state.string.is_none() {
                 continue;
             }
             out_lines.push(stripped);
@@ -9330,6 +9491,21 @@ mod tests {
         assert_eq!(
             minify_code(apl, "apl"),
             "avg←{(+/⍵)÷≢⍵}\ns←'keep ⍝ this'\nt←'it''s ⍝ ok'\nx←1\n"
+        );
+    }
+
+    #[test]
+    fn minify_sas_statement_comments_keep_multiplication() {
+        // SAS was an unknown language, so `* ... ;` statement
+        // comments were kept whole. They strip only where a
+        // statement can start (multiplication and continuation
+        // lines keep their `*`), `%* ... ;` macro comments and
+        // `/* ... */` blocks strip too, and markers inside
+        // strings and DATALINES data are content.
+        let sas = "* header ;\ndata x; set y; z = a * b; * note ;\nw = a\n  * b;\n%* macro note ;\ntitle \"keep * this ;\"; t = 'it''s * ok ;';\n/* block\n comment */ run;\ndata d; input a $; datalines;\n* not a comment ;\n;\nrun;\n";
+        assert_eq!(
+            minify_code(sas, "sas"),
+            "data x; set y; z = a * b;\nw = a\n  * b;\ntitle \"keep * this ;\"; t = 'it''s * ok ;';\nrun;\ndata d; input a $; datalines;\n* not a comment ;\n;\nrun;\n"
         );
     }
 
