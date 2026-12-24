@@ -1522,7 +1522,7 @@ fn shell_heredoc_labels(line: &str) -> Vec<(String, bool)> {
 /// uppercase or `_`, so `a<<~flags` shift-of-negation and plain
 /// `arr << item` start nothing). Quoted strings on the line are
 /// skipped, so `"<<~SQL"` starts nothing either.
-fn ruby_heredoc_labels(line: &str) -> Vec<String> {
+fn ruby_heredoc_labels(line: &str) -> Vec<(String, bool)> {
     let chars: Vec<char> = line.chars().collect();
     let mut out = Vec::new();
     let mut quote: Option<char> = None;
@@ -1572,7 +1572,7 @@ fn ruby_heredoc_labels(line: &str) -> Vec<String> {
                         j += 1;
                     }
                     if label_quote.is_none() || chars.get(j) == label_quote.as_ref() {
-                        out.push(chars[start..j].iter().collect());
+                        out.push((chars[start..j].iter().collect(), squiggly));
                         i = j + usize::from(label_quote.is_some());
                         continue;
                     }
@@ -1583,6 +1583,117 @@ fn ruby_heredoc_labels(line: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// Perl heredoc labels opened on a line, in order, with whether
+/// the closing label may be indented (`<<~`). Only the
+/// unambiguous forms count: `<<LABEL` / `<<~LABEL` with an
+/// uppercase-or-`_` bare label, and quoted `<<"LABEL"` /
+/// `<<'LABEL'` / `` <<`LABEL` `` / `<<\LABEL` (also `<<~` forms),
+/// so shifts (`$a << 2`, `$a<<~flags`) start nothing. Quoted
+/// strings on the line are skipped, so `"<<EOF"` starts nothing.
+fn perl_heredoc_labels(line: &str) -> Vec<(String, bool)> {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out = Vec::new();
+    let mut quote: Option<char> = None;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if let Some(q) = quote {
+            if c == '\\' {
+                i += 2;
+                continue;
+            }
+            if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match c {
+            '\\' => i += 2,
+            '\'' | '"' | '`' => {
+                quote = Some(c);
+                i += 1;
+            }
+            '<' if chars.get(i + 1) == Some(&'<') => {
+                let mut j = i + 2;
+                let squiggly = chars.get(j) == Some(&'~');
+                if squiggly {
+                    j += 1;
+                }
+                let label_quote = match chars.get(j) {
+                    Some(q @ ('\'' | '"' | '`')) => {
+                        j += 1;
+                        Some(*q)
+                    }
+                    Some('\\') => {
+                        j += 1;
+                        Some('\\')
+                    }
+                    _ => None,
+                };
+                let start = j;
+                let first_ok = match chars.get(j) {
+                    Some(c) if label_quote.is_some() => c.is_ascii_alphabetic() || *c == '_',
+                    Some(c) => c.is_ascii_uppercase() || *c == '_',
+                    None => false,
+                };
+                if first_ok {
+                    j += 1;
+                    while matches!(chars.get(j), Some(c) if c.is_ascii_alphanumeric() || *c == '_')
+                    {
+                        j += 1;
+                    }
+                    let closes = match label_quote {
+                        Some('\\') | None => true,
+                        Some(q) => chars.get(j) == Some(&q),
+                    };
+                    if closes {
+                        out.push((chars[start..j].iter().collect(), squiggly));
+                        i = j + usize::from(matches!(label_quote, Some('\'' | '"' | '`')));
+                        continue;
+                    }
+                }
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    out
+}
+
+/// The POD directive word if `line` is one at column 0
+/// (`=head1 Title`, `=cut`, ...), else None. POD is documentation,
+/// not code: a block runs from its first directive to `=cut`.
+fn perl_pod_directive(line: &str) -> Option<&str> {
+    let rest = line.strip_prefix('=')?;
+    let word_len = rest
+        .chars()
+        .take_while(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+        .map(char::len_utf8)
+        .sum::<usize>();
+    let (word, tail) = rest.split_at(word_len);
+    if !tail.is_empty() && !tail.starts_with([' ', '\t']) {
+        return None;
+    }
+    matches!(
+        word,
+        "pod"
+            | "head1"
+            | "head2"
+            | "head3"
+            | "head4"
+            | "over"
+            | "item"
+            | "back"
+            | "begin"
+            | "end"
+            | "for"
+            | "encoding"
+            | "cut"
+    )
+    .then_some(word)
 }
 
 /// A C# string opener at `i`: verbatim `@"..."`, interpolated
@@ -2272,8 +2383,14 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     let mut in_ruby_block = false;
     let julia_lang = lang_lower == "julia";
     let mut julia_depth = 0usize;
-    let mut in_ruby_data = false;
-    let mut ruby_heredocs: Vec<String> = Vec::new();
+    // Perl: POD blocks (`=head1` ... `=cut`) are documentation,
+    // heredoc bodies are string content, and everything after a
+    // `__END__`/`__DATA__` line is data, kept verbatim.
+    let perl_lang = lang_lower == "perl";
+    let mut in_perl_pod = false;
+    let mut in_data_section = false;
+    // Queued Ruby/Perl heredocs: (label, closing label may indent).
+    let mut label_heredocs: Vec<(String, bool)> = Vec::new();
     // Lua long bracket state: (is_comment, `=` level). Long strings
     // [[...]] are content; long comments --[[...]] are dropped.
     let mut in_lua_long: Option<(bool, usize)> = None;
@@ -2311,12 +2428,18 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     let mut in_raw: Option<usize> = None;
     for raw in code.lines() {
         let line = raw.trim_end();
-        if let Some(label) = ruby_heredocs.first().cloned() {
-            // Ruby heredoc body is string content verbatim until
-            // the label alone on a line (indented for `<<~`/`<<-`).
+        if let Some((label, indented)) = label_heredocs.first().cloned() {
+            // Ruby/Perl heredoc body is string content verbatim
+            // until the label alone on a line (indented only for
+            // `<<~`/`<<-` forms).
             out_lines.push(raw.to_string());
-            if raw.trim() == label {
-                ruby_heredocs.remove(0);
+            let closes = if indented {
+                raw.trim() == label
+            } else {
+                line == label
+            };
+            if closes {
+                label_heredocs.remove(0);
             }
             continue;
         }
@@ -2354,8 +2477,32 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             continue;
         }
         if hash_lang {
+            if perl_lang {
+                if in_data_section {
+                    out_lines.push(raw.to_string());
+                    continue;
+                }
+                if in_perl_pod {
+                    if perl_pod_directive(line) == Some("cut") {
+                        in_perl_pod = false;
+                    }
+                    continue;
+                }
+                match perl_pod_directive(line) {
+                    Some("cut") | None => {}
+                    Some(_) => {
+                        in_perl_pod = true;
+                        continue;
+                    }
+                }
+                if line == "__END__" || line == "__DATA__" {
+                    in_data_section = true;
+                    out_lines.push(line.to_string());
+                    continue;
+                }
+            }
             if ruby_lang {
-                if in_ruby_data {
+                if in_data_section {
                     out_lines.push(raw.to_string());
                     continue;
                 }
@@ -2374,7 +2521,7 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                     continue;
                 }
                 if line == "__END__" {
-                    in_ruby_data = true;
+                    in_data_section = true;
                     out_lines.push(line.to_string());
                     continue;
                 }
@@ -2430,7 +2577,10 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 }
             }
             if ruby_lang {
-                ruby_heredocs.extend(ruby_heredoc_labels(&stripped));
+                label_heredocs.extend(ruby_heredoc_labels(&stripped));
+            }
+            if perl_lang {
+                label_heredocs.extend(perl_heredoc_labels(&stripped));
             }
             out_lines.push(stripped);
             continue;
@@ -5836,6 +5986,20 @@ mod tests {
         assert_eq!(
             minify_code(jl, "julia"),
             "x = 1\ny = 2\nz = \"#= keep\"\nw = a b\ns = \"\"\"body #= keep\n\n=# keep\"\"\"\nv = 3\n"
+        );
+    }
+
+    #[test]
+    fn minify_perl_pod_heredoc_and_data() {
+        // Perl POD leaked as code (a `#` inside truncated the
+        // line), heredoc bodies lost blank lines and were cut at
+        // `#`, and the __DATA__ section was minified as code.
+        // Shifts and quoted `<<EOF` start no heredoc, and POD
+        // inside a heredoc body is content.
+        let pl = "my $x = 1; # c\n\n=head1 NAME\n\nDocs # not a comment\n\n=cut\n\nmy $s = <<~\"EOF\";\nhello  # keep\n\n=head1 not pod\n  EOF\nmy $y = $x << 2; # shift\nsay \"<<EOF\"; # quoted\nprint <<'END';\nbody # keep\nEND\n__DATA__\ndata  # keep\n\nmore\n";
+        assert_eq!(
+            minify_code(pl, "perl"),
+            "my $x = 1;\nmy $s = <<~\"EOF\";\nhello  # keep\n\n=head1 not pod\n  EOF\nmy $y = $x << 2;\nsay \"<<EOF\";\nprint <<'END';\nbody # keep\nEND\n__DATA__\ndata  # keep\n\nmore\n"
         );
     }
 

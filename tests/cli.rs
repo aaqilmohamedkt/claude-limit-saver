@@ -1219,3 +1219,22 @@ fn code_julia_nested_block_comments() {
         "x = 1\ny = 2\nz = \"#= keep\"\n"
     );
 }
+
+#[test]
+fn code_perl_pod_heredoc_and_data() {
+    // .pl infers perl: POD blocks are dropped, heredoc bodies
+    // and the __DATA__ section stay verbatim.
+    let path = std::env::temp_dir().join("clsaver-perl-test.pl");
+    std::fs::write(
+        &path,
+        "my $x = 1; # c\n\n=head1 NAME\n\nDocs # stuff\n\n=cut\n\nmy $s = <<EOF;\nhello  # keep\n\nEOF\nprint $s; # done\n__DATA__\ndata  # keep\n\nmore\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "my $x = 1;\nmy $s = <<EOF;\nhello  # keep\n\nEOF\nprint $s;\n__DATA__\ndata  # keep\n\nmore\n"
+    );
+}

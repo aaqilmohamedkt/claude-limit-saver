@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- `clsaver code` now handles Perl POD (`=head1` ... `=cut` blocks are dropped; previously they leaked as code and a `#` inside one truncated the line), keeps heredoc bodies (`<<EOF`, `<<~"EOF"`, `<<'END'`) verbatim instead of dropping their blank lines and cutting them at `#`, and keeps the `__END__`/`__DATA__` section verbatim. Shifts (`$x << 2`) and quoted `<<EOF` start no heredoc, and POD inside a heredoc body is content.
 - `clsaver code` now strips Julia nested `#= ... =#` block comments whole (code after a closing `=#` on the same line is kept, `#=` inside strings/`"""..."""` bodies is content, and tokens either side of a removed block are not glued together); previously the inner lines leaked as code and a `#` inside one truncated the line. Glued `#` line comments (`v = 3# note`) are stripped too.
 - `clsaver code` now handles Ruby `=begin`/`=end` block comments (dropped; previously they leaked as code and a `#` inside one truncated the line), keeps heredoc bodies (`<<~SQL`, `<<-'text'`) verbatim instead of dropping their blank lines, and keeps the `__END__` DATA section verbatim. Shifts (`arr << item`, `a<<~flags`) and quoted `<<~` start no heredoc.
 - `clsaver code` now scans Python f-string `{...}` holes as code: a nested string reusing the outer quote (Python 3.12, e.g. `f"{d["a # b"]}"`) no longer truncates the line at the `#` inside it. Nested f-strings, `rf"..."`, format specs, `{{`/`}}` literals and multi-line `f"""..."""` bodies are handled; real trailing comments are still stripped.
