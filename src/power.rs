@@ -4369,6 +4369,41 @@ fn strip_bqn_comments(line: &str) -> String {
     out.iter().collect::<String>().trim_end().to_string()
 }
 
+/// Strip an Icon `#` line comment. Markers inside `"..."`
+/// strings and `'...'` cset literals (both with backslash
+/// escapes) are content. An unterminated literal keeps the
+/// rest of the line.
+fn strip_icon_comments(line: &str) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<char> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        match c {
+            '#' => break,
+            '"' | '\'' => {
+                out.push(c);
+                i += 1;
+                while i < chars.len() {
+                    out.push(chars[i]);
+                    i += 1;
+                    if chars[i - 1] == '\\' && i < chars.len() {
+                        out.push(chars[i]);
+                        i += 1;
+                    } else if chars[i - 1] == c {
+                        break;
+                    }
+                }
+            }
+            _ => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out.iter().collect::<String>().trim_end().to_string()
+}
+
 /// Strip an AWK `#` line comment. Markers inside `"..."`
 /// strings (backslash escapes) and `/.../` regex literals
 /// are content; a `/` after a value is division (`a / b`,
@@ -5708,6 +5743,9 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     // `/.../` regex literals are content, `/` after a
     // value is division.
     let awk_lang = matches!(lang_lower.as_str(), "awk" | "gawk" | "mawk" | "nawk");
+    // Icon/Unicon: `#` line comments; markers in "..."
+    // strings and '...' cset literals are content.
+    let icon_lang = matches!(lang_lower.as_str(), "icon" | "unicon");
     let mut q_block = false;
     // SAS: `* ... ;` / `%* ... ;` statement and `/* ... */`
     // block comments; markers in strings and DATALINES data
@@ -6037,6 +6075,17 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 continue;
             }
             let stripped = strip_q_comments(line);
+            if stripped.trim().is_empty() {
+                continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if icon_lang {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let stripped = strip_icon_comments(line);
             if stripped.trim().is_empty() {
                 continue;
             }
@@ -10159,6 +10208,18 @@ mod tests {
         assert_eq!(
             minify_code(awk, "awk"),
             "BEGIN { s = \"keep # this\" }\n/x#y/ { print $0 }\n$1 ~ /a\\/b#c/ { n++ }\n{ sub(/[#]/, \"\", $0); r = a / b / c }\n{ x /= 2; y = $0 ~ @/g#h/ }\n{ print \"a \\\" # b\" }\n"
+        );
+    }
+
+    #[test]
+    fn minify_icon_hash_comments_keep_strings_and_csets() {
+        // Icon was an unknown language, so `#` comments were
+        // kept. Markers in strings and cset literals (both
+        // backslash-escaped) are content.
+        let icon = "# header\nprocedure main() # entry\n  write(\"keep # this\") # greet\n  x := '#' ++ '\\'#' # csets\n  write(\"a \\\" # b\") # tail\nend # done\n";
+        assert_eq!(
+            minify_code(icon, "icon"),
+            "procedure main()\n  write(\"keep # this\")\n  x := '#' ++ '\\'#'\n  write(\"a \\\" # b\")\nend\n"
         );
     }
 

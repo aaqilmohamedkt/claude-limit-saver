@@ -1716,3 +1716,22 @@ fn code_stata_comments_inferred_from_extension() {
         "use auto, clear\ngen x = a * b\nlabel var x \"* keep // this\"\n"
     );
 }
+
+#[test]
+fn code_icon_comments_inferred_from_extension() {
+    // .icn infers Icon: `#` comments dropped, markers in
+    // strings and cset literals kept.
+    let path = std::env::temp_dir().join("clsaver-icon-test.icn");
+    std::fs::write(
+        &path,
+        "# header\nprocedure main() # entry\n  write(\"keep # this\") # greet\n  x := '#' # cset\nend\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "procedure main()\n  write(\"keep # this\")\n  x := '#'\nend\n"
+    );
+}
