@@ -480,6 +480,7 @@ fn lang_of(args: &[String], text: &str) -> String {
             "q" => Some("q"),
             "awk" | "gawk" | "mawk" | "nawk" => Some("awk"),
             "icn" => Some("icon"),
+            "sno" | "snobol" | "spt" => Some("snobol"),
             "sas" => Some("sas"),
             "do" | "ado" | "mata" => Some("stata"),
             "jl" => Some("julia"),

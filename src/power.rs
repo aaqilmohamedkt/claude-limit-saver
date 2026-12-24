@@ -4404,6 +4404,53 @@ fn strip_icon_comments(line: &str) -> String {
     out.iter().collect::<String>().trim_end().to_string()
 }
 
+/// Strip a SNOBOL comment: `*` in column 1 comments the
+/// whole line, and `;*` (a `;` statement separator followed
+/// by `*`) comments the rest of the line. Markers inside
+/// `'...'`/`"..."` strings (no escapes in SNOBOL) are
+/// content, and a `*` elsewhere is multiplication. An
+/// unterminated string keeps the rest of the line.
+fn strip_snobol_comments(line: &str) -> String {
+    if line.starts_with('*') {
+        return String::new();
+    }
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<char> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        match c {
+            ';' => {
+                let mut j = i + 1;
+                while j < chars.len() && (chars[j] == ' ' || chars[j] == '\t') {
+                    j += 1;
+                }
+                if j < chars.len() && chars[j] == '*' {
+                    break;
+                }
+                out.push(c);
+                i += 1;
+            }
+            '"' | '\'' => {
+                out.push(c);
+                i += 1;
+                while i < chars.len() {
+                    out.push(chars[i]);
+                    i += 1;
+                    if chars[i - 1] == c {
+                        break;
+                    }
+                }
+            }
+            _ => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out.iter().collect::<String>().trim_end().to_string()
+}
+
 /// Strip an AWK `#` line comment. Markers inside `"..."`
 /// strings (backslash escapes) and `/.../` regex literals
 /// are content; a `/` after a value is division (`a / b`,
@@ -5746,6 +5793,9 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     // Icon/Unicon: `#` line comments; markers in "..."
     // strings and '...' cset literals are content.
     let icon_lang = matches!(lang_lower.as_str(), "icon" | "unicon");
+    // SNOBOL: column-1 `*` and `;*` comments; markers in
+    // strings are content, `*` elsewhere is multiplication.
+    let snobol_lang = matches!(lang_lower.as_str(), "snobol" | "snobol4" | "spitbol");
     let mut q_block = false;
     // SAS: `* ... ;` / `%* ... ;` statement and `/* ... */`
     // block comments; markers in strings and DATALINES data
@@ -6086,6 +6136,17 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 continue;
             }
             let stripped = strip_icon_comments(line);
+            if stripped.trim().is_empty() {
+                continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if snobol_lang {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let stripped = strip_snobol_comments(line);
             if stripped.trim().is_empty() {
                 continue;
             }
@@ -10220,6 +10281,19 @@ mod tests {
         assert_eq!(
             minify_code(icon, "icon"),
             "procedure main()\n  write(\"keep # this\")\n  x := '#' ++ '\\'#'\n  write(\"a \\\" # b\")\nend\n"
+        );
+    }
+
+    #[test]
+    fn minify_snobol_star_comments_keep_strings_and_multiplication() {
+        // SNOBOL was an unknown language, so column-1 `*`
+        // and `;*` comments were kept. Markers in strings
+        // are content; `*` elsewhere is multiplication and
+        // a bare `;` still separates statements.
+        let sno = "* header\n        OUTPUT = \"keep ;* this\" ;* greet\n        X = A * B ; Y = 2 ; * note\n        S = 'it ;* ok'\nEND\n";
+        assert_eq!(
+            minify_code(sno, "snobol"),
+            "        OUTPUT = \"keep ;* this\"\n        X = A * B ; Y = 2\n        S = 'it ;* ok'\nEND\n"
         );
     }
 

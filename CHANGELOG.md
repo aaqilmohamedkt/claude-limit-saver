@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- `clsaver code` now handles SNOBOL/SPITBOL (`.sno`/`.snobol`/`.spt` infer their language): column-1 `*` comment lines and `;*` end-of-line comments are stripped string-aware (previously they were kept, so commented SNOBOL saved nothing) while `;*` inside `'...'`/`"..."` strings, a bare `;` statement separator and `*` as multiplication are kept.
 - `clsaver code` now handles Icon/Unicon (`.icn` infers its language): `#` line comments are stripped string-aware (previously they were kept, so commented Icon saved nothing) while `#` inside `"..."` strings and `'...'` cset literals (both backslash-escaped) is kept.
 - `clsaver code` now handles AWK (`.awk`/`.gawk`/`.mawk`/`.nawk` infer their language): `#` line comments are stripped string-aware (previously they were kept, so commented AWK saved nothing) while `#` inside `"..."` strings and `/.../` regex literals (including character classes and gawk `@/.../` typed regexes) is kept and a `/` after a value stays division (`a / b`, `x /= 2`).
 - `clsaver code` now handles q/kdb+ (`.q` infers its language): `/` line comments and lone-`/` … lone-`\` block comments are stripped string-aware (previously they were kept, so commented q saved nothing) while a glued `/` stays as the over iterator (`+/x`, `f/:x`) or file-symbol path (`` `:a/b ``) and `/` inside `"..."` strings is kept.

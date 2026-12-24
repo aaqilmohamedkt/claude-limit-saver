@@ -1735,3 +1735,22 @@ fn code_icon_comments_inferred_from_extension() {
         "procedure main()\n  write(\"keep # this\")\n  x := '#'\nend\n"
     );
 }
+
+#[test]
+fn code_snobol_comments_inferred_from_extension() {
+    // .sno infers SNOBOL: column-1 `*` and `;*` comments
+    // dropped, markers in strings kept.
+    let path = std::env::temp_dir().join("clsaver-snobol-test.sno");
+    std::fs::write(
+        &path,
+        "* header\n        OUTPUT = \"keep ;* this\" ;* greet\n        X = A * B\nEND\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "        OUTPUT = \"keep ;* this\"\n        X = A * B\nEND\n"
+    );
+}
