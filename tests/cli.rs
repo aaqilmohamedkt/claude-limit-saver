@@ -1642,6 +1642,25 @@ fn code_q_comments_inferred_from_extension() {
 }
 
 #[test]
+fn code_awk_comments_inferred_from_extension() {
+    // .awk infers AWK: `#` comments dropped, markers in
+    // strings/regexes and division kept.
+    let path = std::env::temp_dir().join("clsaver-awk-test.awk");
+    std::fs::write(
+        &path,
+        "# header\nBEGIN { s = \"keep # this\" } # tail\n/x#y/ { r = a / b } # match\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "BEGIN { s = \"keep # this\" }\n/x#y/ { r = a / b }\n"
+    );
+}
+
+#[test]
 fn code_apl_comments_inferred_from_extension() {
     // .apl infers APL: `⍝` comments dropped, markers in
     // '...' character vectors kept.

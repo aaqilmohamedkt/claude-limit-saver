@@ -4369,6 +4369,142 @@ fn strip_bqn_comments(line: &str) -> String {
     out.iter().collect::<String>().trim_end().to_string()
 }
 
+/// Strip an AWK `#` line comment. Markers inside `"..."`
+/// strings (backslash escapes) and `/.../` regex literals
+/// are content; a `/` after a value is division (`a / b`,
+/// `x /= 2`), after an operator/opening/keyword it starts a
+/// regex (pattern, `~ /re/`, `sub(/re/, ...)`), and gawk
+/// `@/.../` is a typed regex. Character classes in a regex
+/// (`/[#]/`, `/[]#]/`) do not end it. An unterminated
+/// string/regex keeps the rest of the line.
+fn strip_awk_comments(line: &str) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<char> = Vec::new();
+    let mut i = 0;
+    // True when the previous token is a value, so `/` divides.
+    let mut value = false;
+    while i < chars.len() {
+        let c = chars[i];
+        match c {
+            '#' => break,
+            '"' => {
+                out.push(c);
+                i += 1;
+                while i < chars.len() {
+                    out.push(chars[i]);
+                    i += 1;
+                    if chars[i - 1] == '\\' && i < chars.len() {
+                        out.push(chars[i]);
+                        i += 1;
+                    } else if chars[i - 1] == '"' {
+                        break;
+                    }
+                }
+                value = true;
+            }
+            '/' if !value => {
+                // Regex literal until an unescaped `/` outside
+                // any `[...]` class.
+                out.push(c);
+                i += 1;
+                let mut class = false;
+                let mut first = true;
+                while i < chars.len() {
+                    let d = chars[i];
+                    out.push(d);
+                    i += 1;
+                    if d == '\\' && i < chars.len() {
+                        out.push(chars[i]);
+                        i += 1;
+                        first = false;
+                    } else if class {
+                        if d == ']' && !first {
+                            class = false;
+                        } else if d != '^' {
+                            first = false;
+                        }
+                    } else if d == '[' {
+                        class = true;
+                        first = true;
+                    } else if d == '/' {
+                        break;
+                    }
+                }
+                value = true;
+            }
+            '@' if chars.get(i + 1) == Some(&'/') && !value => {
+                out.push(c);
+                i += 1;
+            }
+            c if c.is_alphabetic() || c == '_' => {
+                let start = i;
+                while i < chars.len()
+                    && (chars[i].is_alphanumeric() || chars[i] == '_' || chars[i] == ':')
+                {
+                    i += 1;
+                }
+                out.extend_from_slice(&chars[start..i]);
+                let word: String = chars[start..i].iter().collect();
+                value = !matches!(
+                    word.as_str(),
+                    "BEGIN"
+                        | "END"
+                        | "BEGINFILE"
+                        | "ENDFILE"
+                        | "print"
+                        | "printf"
+                        | "return"
+                        | "if"
+                        | "else"
+                        | "while"
+                        | "for"
+                        | "do"
+                        | "switch"
+                        | "case"
+                        | "delete"
+                        | "getline"
+                        | "next"
+                        | "nextfile"
+                        | "exit"
+                        | "in"
+                );
+            }
+            c if c.is_ascii_digit() => {
+                while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '.') {
+                    // Stop before a range/concat dot pair is not
+                    // AWK syntax; a trailing `.` stays numeric.
+                    out.push(chars[i]);
+                    i += 1;
+                }
+                value = true;
+            }
+            ')' | ']' => {
+                out.push(c);
+                i += 1;
+                value = true;
+            }
+            '+' | '-' if chars.get(i + 1) == Some(&c) => {
+                // Prefix ++/-- expects a value next; postfix
+                // follows one. Either way `/` after it in
+                // `x++ / y` divides, and `++x / y` is handled
+                // once x sets value.
+                out.extend_from_slice(&chars[i..i + 2]);
+                i += 2;
+            }
+            c if c.is_whitespace() => {
+                out.push(c);
+                i += 1;
+            }
+            _ => {
+                out.push(c);
+                i += 1;
+                value = false;
+            }
+        }
+    }
+    out.iter().collect::<String>().trim_end().to_string()
+}
+
 /// Strip a q (kdb+) `/` line comment. A `/` only starts a
 /// comment when preceded by a blank or at line start;
 /// glued to a value it is the over iterator (`+/x`,
@@ -5568,6 +5704,10 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     // is the over iterator); a lone `/` ... lone `\` pair
     // is a block comment.
     let q_lang = matches!(lang_lower.as_str(), "q" | "kdb" | "kdb+" | "k");
+    // AWK: `#` line comments; markers in strings and
+    // `/.../` regex literals are content, `/` after a
+    // value is division.
+    let awk_lang = matches!(lang_lower.as_str(), "awk" | "gawk" | "mawk" | "nawk");
     let mut q_block = false;
     // SAS: `* ... ;` / `%* ... ;` statement and `/* ... */`
     // block comments; markers in strings and DATALINES data
@@ -5897,6 +6037,17 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 continue;
             }
             let stripped = strip_q_comments(line);
+            if stripped.trim().is_empty() {
+                continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if awk_lang {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let stripped = strip_awk_comments(line);
             if stripped.trim().is_empty() {
                 continue;
             }
@@ -9996,6 +10147,18 @@ mod tests {
         assert_eq!(
             minify_code(q, "q"),
             "x:1 2 3\ns:sum x\nt:\"keep / this\"\nu:+/x\nv:{x+1}/:y\nf:`:data/trade\nw:\"a \\\" / b\"\ny:2\n"
+        );
+    }
+
+    #[test]
+    fn minify_awk_hash_comments_keep_strings_regexes_and_division() {
+        // AWK was an unknown language, so `#` comments were
+        // kept. Markers in strings and regex literals are
+        // content; `/` after a value is division.
+        let awk = "# header\nBEGIN { s = \"keep # this\" } # tail\n/x#y/ { print $0 } # match\n$1 ~ /a\\/b#c/ { n++ } # esc\n{ sub(/[#]/, \"\", $0); r = a / b / c } # div\n{ x /= 2; y = $0 ~ @/g#h/ } # gawk\n{ print \"a \\\" # b\" } # tail\n";
+        assert_eq!(
+            minify_code(awk, "awk"),
+            "BEGIN { s = \"keep # this\" }\n/x#y/ { print $0 }\n$1 ~ /a\\/b#c/ { n++ }\n{ sub(/[#]/, \"\", $0); r = a / b / c }\n{ x /= 2; y = $0 ~ @/g#h/ }\n{ print \"a \\\" # b\" }\n"
         );
     }
 

@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+- `clsaver code` now handles AWK (`.awk`/`.gawk`/`.mawk`/`.nawk` infer their language): `#` line comments are stripped string-aware (previously they were kept, so commented AWK saved nothing) while `#` inside `"..."` strings and `/.../` regex literals (including character classes and gawk `@/.../` typed regexes) is kept and a `/` after a value stays division (`a / b`, `x /= 2`).
 - `clsaver code` now handles q/kdb+ (`.q` infers its language): `/` line comments and lone-`/` … lone-`\` block comments are stripped string-aware (previously they were kept, so commented q saved nothing) while a glued `/` stays as the over iterator (`+/x`, `f/:x`) or file-symbol path (`` `:a/b ``) and `/` inside `"..."` strings is kept.
 - `clsaver code` now handles BQN (`.bqn` infers its language): `#` line comments are stripped string-aware (previously they were kept, so commented BQN saved nothing) while `#` inside `"..."` strings (`""` is an escaped quote, `""` alone is the empty string) and `'x'` character literals (`'#'`) is kept, including glued comments.
 - `clsaver code` now handles J (`.ijs`/`.ijt` infer their language): `NB.` line comments are stripped string-aware (previously they were kept, so commented J saved nothing) while `NB.` inside `'...'` strings (`''` is an escaped quote), names like `aNB`/`NBx`, and literal noun bodies (`0 : 0`, `noun define`, `Note`, `{{)n ... }}`) are kept verbatim.
