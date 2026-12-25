@@ -5693,6 +5693,155 @@ fn strip_purescript_comments(line: &str, block: &mut usize, string_state: &mut u
     }
 }
 
+/// Strip Lean 4 comments: `--` line comments and nested
+/// `/- ... -/` block comments (may span lines; `/-! ... -/`
+/// module docs and `/-- ... -/` doc comments included, as
+/// both open with `/-`). Markers inside `"..."` strings
+/// (backslash escapes, may span lines, carried in
+/// `string_state` 1), raw strings `r"..."` / `r#"..."#`
+/// (state 2, closing hashes counted in `raw_hashes`),
+/// `'x'` character literals and `«quoted idents»` are
+/// content, and a `'` glued to a name (`x'`) is part of
+/// the name. In Lean `--` starts a comment even glued
+/// (`a--b` comments out `b`), so no boundary check.
+fn strip_lean_comments(
+    line: &str,
+    block: &mut usize,
+    string_state: &mut u8,
+    raw_hashes: &mut usize,
+) -> String {
+    let started_block = *block > 0;
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<char> = Vec::new();
+    let mut i = 0;
+    let mut block_before_code = false;
+    while i < chars.len() {
+        if *block > 0 {
+            if chars[i..].starts_with(&['/', '-']) {
+                *block += 1;
+                i += 2;
+            } else if chars[i..].starts_with(&['-', '/']) {
+                *block -= 1;
+                i += 2;
+                if *block == 0
+                    && out.last().is_some_and(|c| !c.is_whitespace())
+                    && chars.get(i).is_some_and(|c| !c.is_whitespace())
+                {
+                    out.push(' ');
+                }
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if *string_state == 2 {
+            // Raw string closes with `"` + same # count.
+            if chars[i] == '"' && (0..*raw_hashes).all(|k| chars.get(i + 1 + k) == Some(&'#')) {
+                out.push('"');
+                out.extend(std::iter::repeat_n('#', *raw_hashes));
+                i += 1 + *raw_hashes;
+                *string_state = 0;
+                *raw_hashes = 0;
+            } else {
+                out.push(chars[i]);
+                i += 1;
+            }
+            continue;
+        }
+        if *string_state == 1 {
+            out.push(chars[i]);
+            if chars[i] == '\\' && i + 1 < chars.len() {
+                out.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            if chars[i] == '"' {
+                *string_state = 0;
+            }
+            i += 1;
+            continue;
+        }
+        if chars[i..].starts_with(&['/', '-']) {
+            if out.iter().all(|c| c.is_whitespace()) {
+                block_before_code = true;
+            }
+            *block = 1;
+            i += 2;
+            continue;
+        }
+        if chars[i..].starts_with(&['-', '-']) {
+            break;
+        }
+        if chars[i] == 'r'
+            && out
+                .last()
+                .is_none_or(|c| !(c.is_alphanumeric() || *c == '_' || *c == '\''))
+        {
+            // Raw string `r"..."` / `r#"..."#`.
+            let mut j = i + 1;
+            while chars.get(j) == Some(&'#') {
+                j += 1;
+            }
+            if chars.get(j) == Some(&'"') {
+                out.extend(&chars[i..=j]);
+                *raw_hashes = j - i - 1;
+                *string_state = 2;
+                i = j + 1;
+                continue;
+            }
+        }
+        if chars[i] == '"' {
+            out.push('"');
+            i += 1;
+            *string_state = 1;
+            continue;
+        }
+        if chars[i] == '«' {
+            // Quoted identifier: verbatim to `»`.
+            while i < chars.len() {
+                out.push(chars[i]);
+                i += 1;
+                if chars[i - 1] == '»' {
+                    break;
+                }
+            }
+            continue;
+        }
+        if chars[i] == '\''
+            && out
+                .last()
+                .is_none_or(|c| !(c.is_alphanumeric() || *c == '_' || *c == '\''))
+        {
+            // Character literal `'x'` / `'\n'`; a prime glued
+            // to a name (`x'`) never reaches here.
+            let close = if chars.get(i + 1) == Some(&'\\') {
+                (i + 2..usize::min(i + 12, chars.len()))
+                    .find(|&j| chars[j] == '\'' && !chars[j - 1].is_whitespace())
+            } else if chars.get(i + 2) == Some(&'\'') && chars.get(i + 1) != Some(&'\'') {
+                Some(i + 2)
+            } else {
+                None
+            };
+            if let Some(close) = close {
+                out.extend(&chars[i..=close]);
+                i = close + 1;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    let text: String = out.iter().collect();
+    if started_block && *string_state == 0 {
+        text.trim().to_string()
+    } else if block_before_code && *string_state == 0 && !text.trim().is_empty() {
+        let indent: String = line.chars().take_while(|c| c.is_whitespace()).collect();
+        format!("{}{}", indent, text.trim_start())
+    } else {
+        text.trim_end().to_string()
+    }
+}
+
 /// Strip a Roc `#` line comment (`##` doc comments too).
 /// Markers inside `"..."` strings (backslash escapes,
 /// `$(...)` interpolation kept verbatim) and
@@ -7468,6 +7617,13 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     let purescript_lang = matches!(lang_lower.as_str(), "purescript" | "purs");
     let mut purescript_block = 0usize;
     let mut purescript_string = 0u8;
+    // Lean 4: `--` line and nested `/- -/` block comments;
+    // strings (incl. raw), char literals and «quoted
+    // idents» are content.
+    let lean_lang = matches!(lang_lower.as_str(), "lean" | "lean4");
+    let mut lean_block = 0usize;
+    let mut lean_string = 0u8;
+    let mut lean_raw_hashes = 0usize;
     let mut q_block = false;
     // SAS: `* ... ;` / `%* ... ;` statement and `/* ... */`
     // block comments; markers in strings and DATALINES data
@@ -7995,6 +8151,23 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             let stripped =
                 strip_purescript_comments(line, &mut purescript_block, &mut purescript_string);
             if stripped.trim().is_empty() && !was_triple {
+                continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if lean_lang {
+            if line.trim().is_empty() && lean_string == 0 {
+                continue;
+            }
+            let was_string = lean_string != 0;
+            let stripped = strip_lean_comments(
+                line,
+                &mut lean_block,
+                &mut lean_string,
+                &mut lean_raw_hashes,
+            );
+            if stripped.trim().is_empty() && !was_string {
                 continue;
             }
             out_lines.push(stripped);
@@ -12326,6 +12499,20 @@ mod tests {
         assert_eq!(
             minify_code(code, "purescript"),
             "inc x' = x' + 1\ns = \"-- keep {- keep -} \\\"q\\\"\"\nc = '-'\ny = a b\nz = a--b\nt = \"\"\"triple -- keep\n\nline {- keep -}\"\"\"\n"
+        );
+    }
+
+    #[test]
+    fn minify_lean_comments_keep_strings() {
+        // Lean was an unknown language, so `--` and
+        // `/- -/` comments were kept. They strip (doc
+        // forms too), while markers in strings, raw
+        // strings, char literals and «quoted idents»,
+        // and name primes, are content.
+        let code = "/-! Module doc -/\n/-- Adds one -/\n-- header\n/- block\n/- nested -/ still -/\ndef inc (x' : Nat) : Nat := x' + 1 --comment\ndef s := \"-- keep /- keep -/ \\\"q\\\"\" -- tail\ndef c : Char := '-'\ndef y := a/-tight-/b\ndef «odd -- name» := 1\ndef t := r#\"raw -- keep \" still\"# -- tail\n";
+        assert_eq!(
+            minify_code(code, "lean"),
+            "def inc (x' : Nat) : Nat := x' + 1\ndef s := \"-- keep /- keep -/ \\\"q\\\"\"\ndef c : Char := '-'\ndef y := a b\ndef «odd -- name» := 1\ndef t := r#\"raw -- keep \" still\"#\n"
         );
     }
 
