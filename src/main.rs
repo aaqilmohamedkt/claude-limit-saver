@@ -441,11 +441,15 @@ fn lang_of(args: &[String], text: &str) -> String {
             .file_name()
             .map(|n| n.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_default();
-        let by_name = match name.as_str() {
-            "dockerfile" => Some("dockerfile"),
-            "makefile" | "gnumakefile" => Some("make"),
-            ".vimrc" | "vimrc" | "_vimrc" | ".gvimrc" | "gvimrc" => Some("vim"),
-            _ => None,
+        let by_name = if name.ends_with(".blade.php") {
+            Some("blade")
+        } else {
+            match name.as_str() {
+                "dockerfile" => Some("dockerfile"),
+                "makefile" | "gnumakefile" => Some("make"),
+                ".vimrc" | "vimrc" | "_vimrc" | ".gvimrc" | "gvimrc" => Some("vim"),
+                _ => None,
+            }
         };
         let ext = name.rsplit_once('.').map(|(_, e)| e).unwrap_or("");
         let by_ext = match ext {

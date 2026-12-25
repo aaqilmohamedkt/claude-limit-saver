@@ -6474,6 +6474,186 @@ fn find_raw_end(chars: &[char], start: usize) -> Option<usize> {
     None
 }
 
+/// Laravel Blade template state carried across lines:
+/// inside a `{{-- ... --}}` comment, inside an
+/// `@verbatim` / `@php` block whose body is literal,
+/// inside a `{{ ... }}` / `{!! ... !!}` echo or a
+/// directive's `( ... )` arguments, or inside a string
+/// within one of those.
+#[derive(Default)]
+struct BladeState {
+    comment: bool,
+    verbatim: Option<&'static str>, // closing directive
+    echo_close: Option<&'static str>,
+    paren_depth: usize,
+    string: Option<char>,
+}
+
+/// Strip Blade `{{-- ... --}}` comments (including
+/// multi-line). Markers inside strings within echoes
+/// (`{{ ... }}`, `{!! ... !!}`) or directive arguments
+/// (`@if('...')`), inside `@verbatim` / `@php` bodies,
+/// and in escaped echoes (`@{{ ... }}`) / directives
+/// (`@@if`) are literal text and kept verbatim.
+/// Removing a comment does not insert a space:
+/// `a{{-- c --}}b` renders as `ab`. HTML `<!-- -->`
+/// comments render, so they stay.
+fn strip_blade_comments(line: &str, state: &mut BladeState) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<char> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if state.comment {
+            if chars[i..].starts_with(&['-', '-', '}', '}']) {
+                state.comment = false;
+                i += 4;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(close) = state.verbatim {
+            let pat: Vec<char> = close.chars().collect();
+            if chars[i..].starts_with(&pat)
+                && chars
+                    .get(i + pat.len())
+                    .is_none_or(|c| !(c.is_ascii_alphanumeric() || *c == '_'))
+            {
+                out.extend(&pat);
+                i += pat.len();
+                state.verbatim = None;
+            } else {
+                out.push(chars[i]);
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(quote) = state.string {
+            out.push(chars[i]);
+            if chars[i] == '\\' && i + 1 < chars.len() {
+                out.push(chars[i + 1]);
+                i += 2;
+            } else {
+                if chars[i] == quote {
+                    state.string = None;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(close) = state.echo_close {
+            let pat: Vec<char> = close.chars().collect();
+            if chars[i..].starts_with(&pat) {
+                out.extend(&pat);
+                i += pat.len();
+                state.echo_close = None;
+            } else if matches!(chars[i], '"' | '\'') {
+                state.string = Some(chars[i]);
+                out.push(chars[i]);
+                i += 1;
+            } else {
+                out.push(chars[i]);
+                i += 1;
+            }
+            continue;
+        }
+        if state.paren_depth > 0 {
+            match chars[i] {
+                '"' | '\'' => state.string = Some(chars[i]),
+                '(' => state.paren_depth += 1,
+                ')' => state.paren_depth -= 1,
+                _ => {}
+            }
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        if chars[i..].starts_with(&['{', '{', '-', '-']) {
+            state.comment = true;
+            i += 4;
+            continue;
+        }
+        // Escaped echo `@{{ ... }}` is literal text.
+        if chars[i..].starts_with(&['@', '{', '{']) {
+            out.extend(['@', '{', '{']);
+            i += 3;
+            while i < chars.len() {
+                if chars[i..].starts_with(&['}', '}']) {
+                    out.extend(['}', '}']);
+                    i += 2;
+                    break;
+                }
+                out.push(chars[i]);
+                i += 1;
+            }
+            continue;
+        }
+        if chars[i..].starts_with(&['{', '!', '!']) {
+            state.echo_close = Some("!!}");
+            out.extend(['{', '!', '!']);
+            i += 3;
+            continue;
+        }
+        if chars[i..].starts_with(&['{', '{', '{']) {
+            state.echo_close = Some("}}}");
+            out.extend(['{', '{', '{']);
+            i += 3;
+            continue;
+        }
+        if chars[i..].starts_with(&['{', '{']) {
+            state.echo_close = Some("}}");
+            out.extend(['{', '{']);
+            i += 2;
+            continue;
+        }
+        if chars[i] == '@' {
+            // Directive (or `@@escaped`): read the name.
+            let escaped = chars.get(i + 1) == Some(&'@');
+            let start = i + if escaped { 2 } else { 1 };
+            let mut j = start;
+            while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
+                j += 1;
+            }
+            if j > start {
+                let name: String = chars[start..j].iter().collect();
+                out.extend(&chars[i..j]);
+                i = j;
+                if !escaped {
+                    match name.as_str() {
+                        "verbatim" => state.verbatim = Some("@endverbatim"),
+                        // `@php(...)` is a one-liner handled
+                        // by the paren path below; a bare
+                        // `@php` opens a literal PHP block.
+                        "php"
+                            if !chars[i..]
+                                .iter()
+                                .find(|c| **c != ' ' && **c != '\t')
+                                .is_some_and(|c| *c == '(') =>
+                        {
+                            state.verbatim = Some("@endphp");
+                        }
+                        _ => {}
+                    }
+                    // Directive arguments: `@if('...')`.
+                    let mut k = i;
+                    while k < chars.len() && matches!(chars[k], ' ' | '\t') {
+                        k += 1;
+                    }
+                    if state.verbatim.is_none() && k < chars.len() && chars[k] == '(' {
+                        out.extend(&chars[i..=k]);
+                        i = k + 1;
+                        state.paren_depth = 1;
+                    }
+                }
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out.iter().collect::<String>().trim_end().to_string()
+}
+
 /// Strip a Roc `#` line comment (`##` doc comments too).
 /// Markers inside `"..."` strings (backslash escapes,
 /// `$(...)` interpolation kept verbatim) and
@@ -9177,6 +9357,10 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     // markers in tag strings and raw blocks are literal.
     let handlebars_lang = matches!(lang_lower.as_str(), "handlebars" | "hbs" | "mustache");
     let mut handlebars_state = HandlebarsState::default();
+    // Blade: `{{-- --}}` comments; markers in echo /
+    // directive strings and @verbatim bodies are literal.
+    let blade_lang = lang_lower == "blade";
+    let mut blade_state = BladeState::default();
     let mut q_block = false;
     // SAS: `* ... ;` / `%* ... ;` statement and `/* ... */`
     // block comments; markers in strings and DATALINES data
@@ -9865,6 +10049,18 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 continue;
             }
             let stripped = strip_handlebars_comments(line, &mut handlebars_state);
+            if stripped.trim().is_empty() && !was_verbatim {
+                continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if blade_lang {
+            let was_verbatim = blade_state.verbatim.is_some() || blade_state.string.is_some();
+            if line.trim().is_empty() && !was_verbatim {
+                continue;
+            }
+            let stripped = strip_blade_comments(line, &mut blade_state);
             if stripped.trim().is_empty() && !was_verbatim {
                 continue;
             }
@@ -14382,6 +14578,21 @@ mod tests {
         assert_eq!(
             minify_code(code, "handlebars"),
             "<h1>{{title}}</h1>\n{{helper arg=\"{{! keep}}\"}}\n\\{{! literal}}\n{{{{raw}}}}{{!-- keep --}}{{{{/raw}}}}\n<!-- html -->\nab\n"
+        );
+    }
+
+    #[test]
+    fn minify_blade_comments_keep_verbatim_and_strings() {
+        // Blade was an unknown language, so `{{-- --}}`
+        // comments were kept. They strip (multi-line
+        // too), while markers in echo/directive strings,
+        // @verbatim/@php bodies and escaped echoes are
+        // literal text, HTML comments stay, and removal
+        // inserts no space.
+        let code = "{{-- header --}}\n<h1>{{ $title }}</h1> {{-- tail --}}\n{{-- multi\nline --}}\n<p>{{ '--}} keep' }} {!! \"{{-- keep\" !!}</p>\n@if($x === '{{--') yes @endif\n@verbatim\n{{-- keep --}}\n\n@endverbatim\n@php\n$s = '{{-- keep';\n@endphp\n@{{ name }} @@if(true)\n<!-- html -->\na{{-- glued --}}b\n";
+        assert_eq!(
+            minify_code(code, "blade"),
+            "<h1>{{ $title }}</h1>\n<p>{{ '--}} keep' }} {!! \"{{-- keep\" !!}</p>\n@if($x === '{{--') yes @endif\n@verbatim\n{{-- keep --}}\n\n@endverbatim\n@php\n$s = '{{-- keep';\n@endphp\n@{{ name }} @@if(true)\n<!-- html -->\nab\n"
         );
     }
 
