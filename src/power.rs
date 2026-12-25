@@ -7805,6 +7805,95 @@ fn strip_batch_comments(line: &str, state: &mut BatchState) -> String {
     out.trim().to_string()
 }
 
+/// Strip AppleScript comments: `--` and `#` line comments
+/// and nested `(* ... *)` block comments. Markers inside
+/// `"..."` strings (backslash escapes, may span lines),
+/// `|quoted identifiers|` and `«raw terms»` are content,
+/// and removing a block comment must not glue tokens.
+fn strip_applescript_comments(line: &str, block: &mut usize, in_string: &mut bool) -> String {
+    let started_block = *block > 0;
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<char> = Vec::new();
+    let mut i = 0;
+    let mut block_before_code = false;
+    while i < chars.len() {
+        if *block > 0 {
+            if chars[i..].starts_with(&['(', '*']) {
+                *block += 1;
+                i += 2;
+            } else if chars[i..].starts_with(&['*', ')']) {
+                *block -= 1;
+                i += 2;
+                if *block == 0
+                    && out.last().is_some_and(|c| !c.is_whitespace())
+                    && chars.get(i).is_some_and(|c| !c.is_whitespace())
+                {
+                    out.push(' ');
+                }
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if *in_string {
+            out.push(chars[i]);
+            if chars[i] == '\\' && i + 1 < chars.len() {
+                out.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            if chars[i] == '"' {
+                *in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if chars[i..].starts_with(&['-', '-']) || chars[i] == '#' {
+            break;
+        }
+        if chars[i..].starts_with(&['(', '*']) {
+            if out.iter().all(|c| c.is_whitespace()) {
+                block_before_code = true;
+            }
+            *block = 1;
+            i += 2;
+            continue;
+        }
+        if chars[i] == '"' {
+            out.push('"');
+            i += 1;
+            *in_string = true;
+            continue;
+        }
+        if chars[i] == '|' || chars[i] == '\u{ab}' {
+            // |quoted identifier| / «raw term»: verbatim to
+            // the matching closer on this line.
+            let close = if chars[i] == '|' { '|' } else { '\u{bb}' };
+            out.push(chars[i]);
+            i += 1;
+            while i < chars.len() {
+                out.push(chars[i]);
+                i += 1;
+                if chars[i - 1] == close {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    let text: String = out.iter().collect();
+    if started_block && !*in_string {
+        text.trim().to_string()
+    } else if block_before_code && !*in_string && !text.trim().is_empty() {
+        let indent: String = line.chars().take_while(|c| c.is_whitespace()).collect();
+        format!("{}{}", indent, text.trim_start())
+    } else {
+        text.trim_end().to_string()
+    }
+}
+
 fn strip_zig_comments(line: &str) -> String {
     let chars: Vec<char> = line.chars().collect();
     let mut out: Vec<char> = Vec::new();
@@ -8469,6 +8558,12 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     // when the joining line is a comment).
     let batch_lang = matches!(lang_lower.as_str(), "batch" | "bat" | "cmd");
     let mut batch_state = BatchState::default();
+    // AppleScript: `--`/`#` line and nested `(* ... *)`
+    // block comments; markers in strings, |quoted idents|
+    // and «raw terms» are content.
+    let applescript_lang = matches!(lang_lower.as_str(), "applescript" | "osascript");
+    let mut applescript_block = 0usize;
+    let mut applescript_string = false;
     let mut q_block = false;
     // SAS: `* ... ;` / `%* ... ;` statement and `/* ... */`
     // block comments; markers in strings and DATALINES data
@@ -9097,6 +9192,19 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             }
             let stripped = strip_batch_comments(line, &mut batch_state);
             if stripped.trim().is_empty() && !was_continued {
+                continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if applescript_lang {
+            if line.trim().is_empty() && !applescript_string {
+                continue;
+            }
+            let was_string = applescript_string;
+            let stripped =
+                strip_applescript_comments(line, &mut applescript_block, &mut applescript_string);
+            if stripped.trim().is_empty() && !was_string {
                 continue;
             }
             out_lines.push(stripped);
@@ -13533,6 +13641,21 @@ mod tests {
         assert_eq!(
             minify_code(code, "batch"),
             "@echo off\nset X=1\necho REM keep :: keep\necho \"a & REM keep\" ^& :: keep\n:done\ngoto done\nREMARK stays\nif exist x ( REM in block )\n) else REM\nfor %%i in (*.txt) do REM\necho a & REM middle & echo b\necho c\necho hi 2>&1\nREM keep > out.txt\necho joined ^\nREM continuation text\necho after\n"
+        );
+    }
+
+    #[test]
+    fn minify_applescript_comments_keep_strings() {
+        // AppleScript was an unknown language, so `--`, `#`
+        // and `(* ... *)` comments were kept. They strip
+        // (blocks nest), while markers in strings spanning
+        // lines, |quoted identifiers| and «raw terms» stay,
+        // a `\u{ac}` continuation line keeps its code, and
+        // removing a block comment does not glue tokens.
+        let code = "-- header\n# hash header\nset x to 1 -- tail\nset y to 2 # tail\nset s to \"-- keep (* keep *) # \\\"q\\\"\" -- tail\nset m to \"multi\n-- keep\nline\"\nset |my -- var| to \u{ab}class -- keep\u{bb}\n(* block\n (* nested *) still *) set z to a(*glued*)b\nset w to \u{ac}\n    3 -- tail\n";
+        assert_eq!(
+            minify_code(code, "applescript"),
+            "set x to 1\nset y to 2\nset s to \"-- keep (* keep *) # \\\"q\\\"\"\nset m to \"multi\n-- keep\nline\"\nset |my -- var| to \u{ab}class -- keep\u{bb}\nset z to a b\nset w to \u{ac}\n    3\n"
         );
     }
 

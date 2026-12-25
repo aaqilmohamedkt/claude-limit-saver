@@ -2187,3 +2187,22 @@ fn code_batch_comments_inferred_from_extension() {
         "@echo off\necho REM keep\n:done\nset X=1\n"
     );
 }
+
+#[test]
+fn code_applescript_comments_inferred_from_extension() {
+    // .applescript infers AppleScript: `--`/`#`/`(* *)`
+    // comments dropped, markers in strings kept.
+    let path = std::env::temp_dir().join("clsaver-applescript-test.applescript");
+    std::fs::write(
+        &path,
+        "-- header\nset x to 1 -- tail\nset s to \"-- keep\" # tail\n(* block *) set y to 2\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "set x to 1\nset s to \"-- keep\"\nset y to 2\n"
+    );
+}
