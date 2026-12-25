@@ -6323,6 +6323,157 @@ fn find_tag_end(chars: &[char], start: usize) -> Option<usize> {
     None
 }
 
+/// Handlebars/Mustache template state carried across
+/// lines: inside a `{{!-- ... --}}` long comment or a
+/// `{{! ... }}` short comment, inside a raw block
+/// `{{{{name}}}}...{{{{/name}}}}` whose body is literal
+/// text, inside a `{{ ... }}` tag, or inside a string
+/// within a tag.
+#[derive(Default)]
+struct HandlebarsState {
+    comment: Option<bool>, // Some(true) = long `--}}` form
+    raw: Option<String>,
+    tag: bool,
+    string: Option<char>,
+}
+
+/// Strip Handlebars `{{!-- ... --}}` and `{{! ... }}`
+/// comments (including multi-line and whitespace-control
+/// `{{~!-- ... --~}}` forms; Mustache shares the short
+/// form). Markers inside strings within `{{ ... }}` tags,
+/// inside raw blocks and after an escaped `\{{` are
+/// literal text and kept verbatim. Removing a comment
+/// does not insert a space: `a{{! c }}b` renders as `ab`.
+/// HTML `<!-- -->` comments render, so they stay.
+fn strip_handlebars_comments(line: &str, state: &mut HandlebarsState) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<char> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if let Some(long) = state.comment {
+            if long && chars[i..].starts_with(&['-', '-', '~', '}', '}']) {
+                state.comment = None;
+                i += 5;
+            } else if long && chars[i..].starts_with(&['-', '-', '}', '}']) {
+                state.comment = None;
+                i += 4;
+            } else if !long && chars[i..].starts_with(&['~', '}', '}']) {
+                state.comment = None;
+                i += 3;
+            } else if !long && chars[i..].starts_with(&['}', '}']) {
+                state.comment = None;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(name) = state.raw.clone() {
+            if chars[i..].starts_with(&['{', '{', '{', '{']) {
+                if let Some(end) = find_raw_end(&chars, i + 4) {
+                    let inner: String = chars[i + 4..end].iter().collect();
+                    let word = inner.trim().trim_matches('~').trim();
+                    if word.strip_prefix('/') == Some(name.as_str()) {
+                        out.extend(&chars[i..end + 4]);
+                        i = end + 4;
+                        state.raw = None;
+                        continue;
+                    }
+                }
+            }
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        if let Some(quote) = state.string {
+            out.push(chars[i]);
+            if chars[i] == '\\' && i + 1 < chars.len() {
+                out.push(chars[i + 1]);
+                i += 2;
+            } else {
+                if chars[i] == quote {
+                    state.string = None;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if state.tag {
+            if matches!(chars[i], '"' | '\'') {
+                state.string = Some(chars[i]);
+                out.push(chars[i]);
+                i += 1;
+                continue;
+            }
+            if chars[i..].starts_with(&['}', '}']) {
+                out.extend(['}', '}']);
+                i += 2;
+                state.tag = false;
+                continue;
+            }
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        // Escaped mustache: literal text, not a tag.
+        if chars[i..].starts_with(&['\\', '{', '{']) {
+            out.extend(['\\', '{', '{']);
+            i += 3;
+            continue;
+        }
+        // Raw block open: `{{{{name}}}}`.
+        if chars[i..].starts_with(&['{', '{', '{', '{']) {
+            if let Some(end) = find_raw_end(&chars, i + 4) {
+                let inner: String = chars[i + 4..end].iter().collect();
+                let word = inner.trim().trim_matches('~').trim().to_string();
+                if !word.is_empty() && !word.starts_with('/') {
+                    out.extend(&chars[i..end + 4]);
+                    i = end + 4;
+                    state.raw = Some(word);
+                    continue;
+                }
+            }
+        }
+        // Comments: `{{!--`, `{{~!--`, `{{!`, `{{~!`.
+        let rest = &chars[i..];
+        let bang = if rest.starts_with(&['{', '{', '!']) {
+            Some(3)
+        } else if rest.starts_with(&['{', '{', '~', '!']) {
+            Some(4)
+        } else {
+            None
+        };
+        if let Some(n) = bang {
+            let long = chars[i + n..].starts_with(&['-', '-']);
+            state.comment = Some(long);
+            i += n + if long { 2 } else { 0 };
+            continue;
+        }
+        if chars[i..].starts_with(&['{', '{']) {
+            state.tag = true;
+            out.extend(['{', '{']);
+            i += 2;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out.iter().collect::<String>().trim_end().to_string()
+}
+
+/// Index of the `}}}}` closing a raw-block tag opened
+/// before `start`, or None if it does not close here.
+fn find_raw_end(chars: &[char], start: usize) -> Option<usize> {
+    let mut i = start;
+    while i + 3 < chars.len() {
+        if chars[i..].starts_with(&['}', '}', '}', '}']) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Strip a Roc `#` line comment (`##` doc comments too).
 /// Markers inside `"..."` strings (backslash escapes,
 /// `$(...)` interpolation kept verbatim) and
@@ -9022,6 +9173,10 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     // and `{% raw %}` bodies are literal text.
     let jinja_lang = matches!(lang_lower.as_str(), "jinja" | "jinja2");
     let mut jinja_state = JinjaState::default();
+    // Handlebars/Mustache: `{{!-- --}}` / `{{! }}` comments;
+    // markers in tag strings and raw blocks are literal.
+    let handlebars_lang = matches!(lang_lower.as_str(), "handlebars" | "hbs" | "mustache");
+    let mut handlebars_state = HandlebarsState::default();
     let mut q_block = false;
     // SAS: `* ... ;` / `%* ... ;` statement and `/* ... */`
     // block comments; markers in strings and DATALINES data
@@ -9698,6 +9853,18 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 continue;
             }
             let stripped = strip_jinja_comments(line, &mut jinja_state);
+            if stripped.trim().is_empty() && !was_verbatim {
+                continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if handlebars_lang {
+            let was_verbatim = handlebars_state.raw.is_some() || handlebars_state.string.is_some();
+            if line.trim().is_empty() && !was_verbatim {
+                continue;
+            }
+            let stripped = strip_handlebars_comments(line, &mut handlebars_state);
             if stripped.trim().is_empty() && !was_verbatim {
                 continue;
             }
@@ -14199,6 +14366,22 @@ mod tests {
         assert_eq!(
             minify_code(code, "jinja"),
             "<h1>{{ title }}</h1>\n{% set x = \"{# keep\" %} {{ '{# keep' }}\n{% raw %}{# keep #}{{ x }}{% endraw %}\nab\n{% verbatim %}{# keep #}{% endverbatim %}\n"
+        );
+    }
+
+    #[test]
+    fn minify_handlebars_comments_keep_raw_and_strings() {
+        // Handlebars was an unknown language, so
+        // `{{!-- --}}` / `{{! }}` comments were kept.
+        // They strip (multi-line long form may contain
+        // `}}`; whitespace-control forms too), while
+        // markers in tag strings, raw blocks and after
+        // `\\{{` are literal text, HTML comments stay,
+        // and removal inserts no space.
+        let code = "{{!-- header }} still --}}\n<h1>{{title}}</h1> {{! tail }}\n{{~!-- multi\nline --~}}\n{{helper arg=\"{{! keep}}\"}}\n\\{{! literal}}\n{{{{raw}}}}{{!-- keep --}}{{{{/raw}}}}\n<!-- html -->\na{{! glued }}b\n";
+        assert_eq!(
+            minify_code(code, "handlebars"),
+            "<h1>{{title}}</h1>\n{{helper arg=\"{{! keep}}\"}}\n\\{{! literal}}\n{{{{raw}}}}{{!-- keep --}}{{{{/raw}}}}\n<!-- html -->\nab\n"
         );
     }
 

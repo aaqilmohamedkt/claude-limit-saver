@@ -509,6 +509,7 @@ fn lang_of(args: &[String], text: &str) -> String {
             "nix" => Some("nix"),
             "gd" => Some("gdscript"),
             "jinja" | "jinja2" | "j2" => Some("jinja"),
+            "hbs" | "handlebars" | "mustache" => Some("handlebars"),
             "sas" => Some("sas"),
             "do" | "ado" | "mata" => Some("stata"),
             "jl" => Some("julia"),
