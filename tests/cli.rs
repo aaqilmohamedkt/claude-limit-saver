@@ -2437,3 +2437,25 @@ fn code_razor_comments_inferred_from_extension() {
         );
     }
 }
+
+#[test]
+fn code_velocity_comments_inferred_from_extension() {
+    // .vm / .vtl infer Velocity: `##` / `#* *#` comments
+    // dropped, markers in directive strings and unparsed
+    // bodies kept.
+    for name in ["clsaver-velocity-test.vm", "clsaver-velocity-test.vtl"] {
+        let path = std::env::temp_dir().join(name);
+        std::fs::write(
+            &path,
+            "## header\n<h1>$title</h1> ## tail\n#set($x = \"## keep\")\n#[[ ## keep ]]#\n",
+        )
+        .unwrap();
+        let out = run(&["code", path.to_str().unwrap()], b"");
+        let _ = std::fs::remove_file(&path);
+        assert!(out.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "<h1>$title</h1>\n#set($x = \"## keep\")\n#[[ ## keep ]]#\n"
+        );
+    }
+}

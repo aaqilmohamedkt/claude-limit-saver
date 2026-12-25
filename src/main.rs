@@ -521,6 +521,7 @@ fn lang_of(args: &[String], text: &str) -> String {
             "erb" | "rhtml" => Some("erb"),
             "twig" => Some("twig"),
             "cshtml" | "razor" => Some("razor"),
+            "vm" | "vtl" => Some("velocity"),
             "sas" => Some("sas"),
             "do" | "ado" | "mata" => Some("stata"),
             "jl" => Some("julia"),

@@ -6497,6 +6497,257 @@ fn find_tag_end(chars: &[char], start: usize) -> Option<usize> {
     None
 }
 
+/// One frame of Velocity string scanning: a `'...'` /
+/// `"..."` string within a directive or reference call, or
+/// a `${ ... }` interpolation hole within a double-quoted
+/// string scanned as code (nested strings included).
+enum VelocityFrame {
+    Str(char),
+    Hole(usize),
+}
+
+/// Velocity (VTL) template state carried across lines:
+/// inside a `#* ... *#` block comment, inside an unparsed
+/// `#[[ ... ]]#` body whose text is literal, inside a
+/// string / interpolation hole, or inside directive /
+/// reference-call parentheses, brackets or formal braces
+/// (stack of expected closers) where strings may appear.
+#[derive(Default)]
+struct VelocityState {
+    block: bool,
+    unparsed: bool,
+    frames: Vec<VelocityFrame>,
+    code: Vec<char>,
+}
+
+/// Strip Velocity `##` line comments and `#* ... *#`
+/// (including `#** ... *#`) block comments. Markers inside
+/// strings within directives (`#set($x = "##")`, formal
+/// `#{set}(...)`, block macros `#@name(...)`), reference
+/// calls/indexes (`$foo.bar("##")`, `$foo["##"]`,
+/// `${foo.bar("##")}`) and `${ ... }` interpolation holes
+/// in double-quoted strings, inside unparsed
+/// `#[[ ... ]]#` bodies, and after an escaped `\#` are
+/// literal text and kept verbatim. A lone `#` (CSS colour,
+/// anchor) is text. Removing a comment does not insert a
+/// space: `a#* c *#b` renders as `ab`. HTML `<!-- -->`
+/// comments render, so they stay.
+fn strip_velocity_comments(line: &str, state: &mut VelocityState) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<char> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if state.block {
+            if chars[i..].starts_with(&['*', '#']) {
+                state.block = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if state.unparsed {
+            if chars[i..].starts_with(&[']', ']', '#']) {
+                out.extend([']', ']', '#']);
+                state.unparsed = false;
+                i += 3;
+            } else {
+                out.push(chars[i]);
+                i += 1;
+            }
+            continue;
+        }
+        // Inside a string: copy verbatim; a `${` / `$!{`
+        // hole in a double-quoted string is scanned as code
+        // so a nested string cannot close the outer one.
+        if matches!(state.frames.last(), Some(VelocityFrame::Str(_))) {
+            let quote = match state.frames.last() {
+                Some(VelocityFrame::Str(q)) => *q,
+                _ => unreachable!(),
+            };
+            if quote == '"'
+                && (chars[i..].starts_with(&['$', '{']) || chars[i..].starts_with(&['$', '!', '{']))
+            {
+                let n = if chars[i + 1] == '!' { 3 } else { 2 };
+                out.extend(&chars[i..i + n]);
+                state.frames.push(VelocityFrame::Hole(1));
+                i += n;
+                continue;
+            }
+            out.push(chars[i]);
+            if chars[i] == '\\' && i + 1 < chars.len() {
+                out.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            if chars[i] == quote {
+                state.frames.pop();
+            }
+            i += 1;
+            continue;
+        }
+        let in_hole = matches!(state.frames.last(), Some(VelocityFrame::Hole(_)));
+        if in_hole || !state.code.is_empty() {
+            // Directive / reference-call / hole code: strings
+            // start here, brackets nest, comments strip.
+            if chars[i..].starts_with(&['#', '#']) {
+                break;
+            }
+            if chars[i..].starts_with(&['#', '*']) {
+                state.block = true;
+                i += 2;
+                continue;
+            }
+            if matches!(chars[i], '"' | '\'') {
+                state.frames.push(VelocityFrame::Str(chars[i]));
+                out.push(chars[i]);
+                i += 1;
+                continue;
+            }
+            if in_hole {
+                match chars[i] {
+                    '{' => {
+                        if let Some(VelocityFrame::Hole(d)) = state.frames.last_mut() {
+                            *d += 1;
+                        }
+                    }
+                    '}' => {
+                        let done = match state.frames.last_mut() {
+                            Some(VelocityFrame::Hole(d)) => {
+                                *d -= 1;
+                                *d == 0
+                            }
+                            _ => false,
+                        };
+                        if done {
+                            state.frames.pop();
+                        }
+                    }
+                    _ => {}
+                }
+                out.push(chars[i]);
+                i += 1;
+                continue;
+            }
+            match chars[i] {
+                '(' => state.code.push(')'),
+                '[' => state.code.push(']'),
+                '{' => state.code.push('}'),
+                ')' | ']' | '}' if state.code.last() == Some(&chars[i]) => {
+                    state.code.pop();
+                }
+                _ => {}
+            }
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        // Template text.
+        if chars[i] == '\\' && i + 1 < chars.len() && matches!(chars[i + 1], '#' | '$' | '\\') {
+            out.extend([chars[i], chars[i + 1]]);
+            i += 2;
+            continue;
+        }
+        if chars[i..].starts_with(&['#', '[', '[']) {
+            out.extend(['#', '[', '[']);
+            state.unparsed = true;
+            i += 3;
+            continue;
+        }
+        if chars[i..].starts_with(&['#', '#']) {
+            break;
+        }
+        if chars[i..].starts_with(&['#', '*']) {
+            state.block = true;
+            i += 2;
+            continue;
+        }
+        if chars[i] == '#' {
+            // Directive / macro call: `#name(`, `#@name(` or
+            // formal `#{name}(` enters code context so its
+            // argument strings are protected. A bare `#name`
+            // or `#` before a space/digit is plain text.
+            let mut j = i + 1;
+            let mut formal = false;
+            if j < chars.len() && chars[j] == '@' {
+                j += 1;
+            } else if j < chars.len() && chars[j] == '{' {
+                formal = true;
+                j += 1;
+            }
+            let name_start = j;
+            while j < chars.len() && (chars[j].is_alphanumeric() || chars[j] == '_') {
+                j += 1;
+            }
+            if j > name_start
+                && chars[name_start].is_alphabetic()
+                && (!formal || (j < chars.len() && chars[j] == '}'))
+            {
+                let mut k = if formal { j + 1 } else { j };
+                while k < chars.len() && matches!(chars[k], ' ' | '\t') {
+                    k += 1;
+                }
+                if k < chars.len() && chars[k] == '(' {
+                    out.extend(&chars[i..=k]);
+                    state.code.push(')');
+                    i = k + 1;
+                    continue;
+                }
+            }
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        if chars[i] == '$' {
+            // Reference: `$name`, `$!name`, `${...}`,
+            // `$!{...}`; a following call/index enters code
+            // context. A lone `$` is plain text.
+            let mut j = i + 1;
+            if j < chars.len() && chars[j] == '!' {
+                j += 1;
+            }
+            if j < chars.len() && chars[j] == '{' {
+                out.extend(&chars[i..=j]);
+                state.code.push('}');
+                i = j + 1;
+                continue;
+            }
+            let name_start = j;
+            while j < chars.len() && (chars[j].is_alphanumeric() || chars[j] == '_') {
+                j += 1;
+            }
+            if j > name_start && chars[name_start].is_alphabetic() {
+                // Property/method chain: `.name` segments.
+                loop {
+                    if j + 1 < chars.len() && chars[j] == '.' && chars[j + 1].is_alphabetic() {
+                        j += 1;
+                        while j < chars.len() && (chars[j].is_alphanumeric() || chars[j] == '_') {
+                            j += 1;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+                if j < chars.len() && matches!(chars[j], '(' | '[') {
+                    out.extend(&chars[i..=j]);
+                    state.code.push(if chars[j] == '(' { ')' } else { ']' });
+                    i = j + 1;
+                    continue;
+                }
+                out.extend(&chars[i..j]);
+                i = j;
+                continue;
+            }
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out.iter().collect::<String>().trim_end().to_string()
+}
+
 /// One frame of Razor C# string scanning: a string literal
 /// (regular, verbatim `@"..."`, interpolated `$"..."`, raw
 /// `"""..."""` with its quote count, or a `'x'` char literal)
@@ -10631,6 +10882,11 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     // within code blocks / expressions are literal text.
     let razor_lang = lang_lower == "razor";
     let mut razor_state = RazorState::default();
+    // Velocity: `##` / `#* *#` comments; markers in
+    // directive/reference strings and unparsed bodies
+    // are literal text.
+    let velocity_lang = matches!(lang_lower.as_str(), "velocity" | "vtl" | "vm");
+    let mut velocity_state = VelocityState::default();
     let mut q_block = false;
     // SAS: `* ... ;` / `%* ... ;` statement and `/* ... */`
     // block comments; markers in strings and DATALINES data
@@ -11422,6 +11678,20 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 continue;
             }
             let stripped = strip_razor_comments(line, &mut razor_state);
+            if stripped.trim().is_empty() && !was_verbatim {
+                continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if velocity_lang {
+            let was_verbatim = velocity_state.unparsed
+                || !velocity_state.frames.is_empty()
+                || !velocity_state.code.is_empty();
+            if line.trim().is_empty() && !was_verbatim {
+                continue;
+            }
+            let stripped = strip_velocity_comments(line, &mut velocity_state);
             if stripped.trim().is_empty() && !was_verbatim {
                 continue;
             }
@@ -16378,6 +16648,21 @@ mod tests {
         assert_eq!(
             minify_code(code, "razor"),
             "<h1>@Model.Title</h1>\n<p>@@home ab <!-- html --> user@example.com</p>\n@{ var s = \"@* keep *@\";\n   var v = @\"@* keep \"\"q\"\" *@\"; var w = $\"x {Model[\"@*\"]} y\";  }\n<p>@( \"@* keep\" ) @Html.ActionLink(\"@* keep\") @Model[\"@* keep\"]</p>\n@if (Model.Name == \"@* keep\") { <p></p> }\n@functions { string S() => \"@* keep\"; }\n@{ <text> hi</text> @:  tail }\n"
+        );
+    }
+    #[test]
+    fn minify_velocity_comments_keep_strings_and_literal() {
+        // Velocity was an unknown language, so `##` and
+        // `#* *#` comments were kept. They strip
+        // (multi-line and `#** *#` too), while markers in
+        // directive/reference strings, interpolation holes,
+        // unparsed bodies and after `\#` are literal text;
+        // a lone `#` is text, HTML comments stay, and
+        // removal inserts no space.
+        let code = "## header\n<h1>$title</h1> ## tail\n#* multi\nline *#\n<p>a#* glued *#b #fff <!-- html --> \\## literal</p>\n#set($x = \"## keep\") #set($y = '## keep') #{set}($z = \"#* keep *#\")\n<p>$foo.bar(\"## keep\") $foo[\"## keep\"] ${foo.bar(\"## keep\")}</p>\n#set($w = \"a ${foo.bar(\"## keep\")} b\") ## tail\n#[[ ## keep\n#* keep *# ]]#\n#@macro(\"## keep\") body #end\n";
+        assert_eq!(
+            minify_code(code, "velocity"),
+            "<h1>$title</h1>\n<p>ab #fff <!-- html --> \\## literal</p>\n#set($x = \"## keep\") #set($y = '## keep') #{set}($z = \"#* keep *#\")\n<p>$foo.bar(\"## keep\") $foo[\"## keep\"] ${foo.bar(\"## keep\")}</p>\n#set($w = \"a ${foo.bar(\"## keep\")} b\")\n#[[ ## keep\n#* keep *# ]]#\n#@macro(\"## keep\") body #end\n"
         );
     }
 }
