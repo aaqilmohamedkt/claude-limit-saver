@@ -6032,6 +6032,78 @@ fn strip_isabelle_comments(
     }
 }
 
+/// Strip Standard ML nested `(* ... *)` comments (depth
+/// in `block`, may span lines). Markers inside `"..."`
+/// strings and `#"..."` character literals (backslash
+/// escapes; a `\ ... \` string gap may span lines,
+/// carried in `in_string`) are content. Identifiers may
+/// contain primes (`x'`).
+fn strip_sml_comments(line: &str, block: &mut usize, in_string: &mut bool) -> String {
+    let started_block = *block > 0;
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<char> = Vec::new();
+    let mut i = 0;
+    let mut block_before_code = false;
+    while i < chars.len() {
+        if *block > 0 {
+            if chars[i..].starts_with(&['(', '*']) {
+                *block += 1;
+                i += 2;
+            } else if chars[i..].starts_with(&['*', ')']) {
+                *block -= 1;
+                i += 2;
+                if *block == 0
+                    && out.last().is_some_and(|c| !c.is_whitespace())
+                    && chars.get(i).is_some_and(|c| !c.is_whitespace())
+                {
+                    out.push(' ');
+                }
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if *in_string {
+            out.push(chars[i]);
+            if chars[i] == '\\' && i + 1 < chars.len() {
+                out.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            if chars[i] == '"' {
+                *in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if chars[i..].starts_with(&['(', '*']) {
+            if out.iter().all(|c| c.is_whitespace()) {
+                block_before_code = true;
+            }
+            *block = 1;
+            i += 2;
+            continue;
+        }
+        if chars[i] == '"' {
+            out.push('"');
+            i += 1;
+            *in_string = true;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    let text: String = out.iter().collect();
+    if started_block && !*in_string {
+        text.trim().to_string()
+    } else if block_before_code && !*in_string && !text.trim().is_empty() {
+        let indent: String = line.chars().take_while(|c| c.is_whitespace()).collect();
+        format!("{}{}", indent, text.trim_start())
+    } else {
+        text.trim_end().to_string()
+    }
+}
+
 /// Strip a Roc `#` line comment (`##` doc comments too).
 /// Markers inside `"..."` strings (backslash escapes,
 /// `$(...)` interpolation kept verbatim) and
@@ -7828,6 +7900,11 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     let mut isabelle_string = false;
     let mut isabelle_cartouche = 0usize;
     let mut isabelle_verbatim = false;
+    // Standard ML: nested `(* ... *)` comments; markers
+    // in strings / `#"..."` char literals are content.
+    let sml_lang = matches!(lang_lower.as_str(), "sml" | "standardml" | "standard-ml");
+    let mut sml_block = 0usize;
+    let mut sml_string = false;
     let mut q_block = false;
     // SAS: `* ... ;` / `%* ... ;` statement and `/* ... */`
     // block comments; markers in strings and DATALINES data
@@ -8402,6 +8479,18 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 &mut isabelle_verbatim,
             );
             if stripped.trim().is_empty() && !was_verbatim {
+                continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if sml_lang {
+            if line.trim().is_empty() && !sml_string {
+                continue;
+            }
+            let was_string = sml_string;
+            let stripped = strip_sml_comments(line, &mut sml_block, &mut sml_string);
+            if stripped.trim().is_empty() && !was_string {
                 continue;
             }
             out_lines.push(stripped);
@@ -12776,6 +12865,21 @@ mod tests {
         assert_eq!(
             minify_code(code, "isabelle"),
             "theory Demo imports Main begin\ndefinition s :: \"nat \\<Rightarrow> nat\" where \"s x = x + 1\"\ntext \\<open>Some (* keep *) \\<open>inner\\<close> text\n\nmore (* keep *)\\<close>\nML {* val s = \"(* keep *)\" *}\ndefinition y = a b\nend\n"
+        );
+    }
+
+    #[test]
+    fn minify_sml_comments_keep_strings() {
+        // Standard ML was an unknown language, so nested
+        // `(* ... *)` comments were kept. They strip,
+        // while markers in strings (escapes, `\ ... \`
+        // gaps spanning lines), `#"..."` char literals
+        // and name primes are content, and removing a
+        // comment must not glue tokens.
+        let code = "(* header\n(* nested *) still *)\nfun inc x' = x' + 1 (* tail *)\nval s = \"(* keep *) \\\"q\\\"\" (* tail *)\nval c = #\"*\"\nval g = \"one \\\n   \\ two (* keep *)\" (* tail *)\nval y = a(*tight*)b\n";
+        assert_eq!(
+            minify_code(code, "sml"),
+            "fun inc x' = x' + 1\nval s = \"(* keep *) \\\"q\\\"\"\nval c = #\"*\"\nval g = \"one \\\n   \\ two (* keep *)\"\nval y = a b\n"
         );
     }
 

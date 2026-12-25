@@ -501,6 +501,7 @@ fn lang_of(args: &[String], text: &str) -> String {
             "purs" => Some("purescript"),
             "lean" => Some("lean"),
             "thy" => Some("isabelle"),
+            "sml" | "sig" | "fun" => Some("sml"),
             "sas" => Some("sas"),
             "do" | "ado" | "mata" => Some("stata"),
             "jl" => Some("julia"),

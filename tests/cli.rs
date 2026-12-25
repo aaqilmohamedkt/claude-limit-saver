@@ -2094,6 +2094,25 @@ fn code_isabelle_comments_inferred_from_extension() {
 }
 
 #[test]
+fn code_sml_comments_inferred_from_extension() {
+    // .sml infers Standard ML: nested `(* ... *)`
+    // comments dropped, string markers kept.
+    let path = std::env::temp_dir().join("clsaver-sml-test.sml");
+    std::fs::write(
+        &path,
+        "(* header *)\nfun inc x = x + 1 (* tail *)\nval s = \"(* keep *)\" (* tail *)\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "fun inc x = x + 1\nval s = \"(* keep *)\"\n"
+    );
+}
+
+#[test]
 fn code_roc_comments_inferred_from_extension() {
     // .roc infers Roc: `#`/`##` comments dropped,
     // string markers kept.
