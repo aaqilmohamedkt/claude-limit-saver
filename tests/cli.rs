@@ -2149,3 +2149,22 @@ fn code_zig_comments_inferred_from_extension() {
         "const s = \"// keep\";\nconst m =\n    \\\\keep // this\n    ;\n"
     );
 }
+
+#[test]
+fn code_tcl_comments_inferred_from_extension() {
+    // .tcl infers Tcl: `#` comments strip only where a
+    // command is expected; a `#` argument stays.
+    let path = std::env::temp_dir().join("clsaver-tcl-test.tcl");
+    std::fs::write(
+        &path,
+        "# header\nset a 1 ;# tail\nset b \"# keep\"\nset c foo # not a comment\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "set a 1 ;\nset b \"# keep\"\nset c foo # not a comment\n"
+    );
+}

@@ -503,6 +503,7 @@ fn lang_of(args: &[String], text: &str) -> String {
             "thy" => Some("isabelle"),
             "sml" | "sig" | "fun" => Some("sml"),
             "zig" => Some("zig"),
+            "tcl" | "tk" => Some("tcl"),
             "sas" => Some("sas"),
             "do" | "ado" | "mata" => Some("stata"),
             "jl" => Some("julia"),

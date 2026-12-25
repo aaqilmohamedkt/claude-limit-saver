@@ -7544,6 +7544,217 @@ fn strip_zig_comments(line: &str) -> String {
     out.iter().collect::<String>().trim_end().to_string()
 }
 
+/// One Tcl parsing context. Tcl is not line-oriented like
+/// most `#`-comment languages: `#` starts a comment only
+/// where a command is expected (start of a script, or after
+/// a newline or `;`), so `set a 1 # note` passes `#` as an
+/// argument and must be kept, while `set a 1 ;# note` is a
+/// comment. `{...}` brace words and `"..."` quoted words
+/// (only special at the start of a word) may span lines and
+/// are kept verbatim — a `#` line inside braces is data
+/// (or a proc body) and stripping it could change a string
+/// value, so it stays. `[...]` command substitution nests
+/// a fresh script context where comments work again.
+enum TclFrame {
+    Script {
+        bracket: bool,
+        expect_command: bool,
+        word_start: bool,
+    },
+    Brace(usize),
+    Quote,
+}
+
+fn strip_tcl_comments(
+    line: &str,
+    stack: &mut Vec<TclFrame>,
+    comment_continued: &mut bool,
+) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    // A comment whose line ends in a backslash continues
+    // onto the next line in Tcl.
+    let ends_continued = {
+        let t: String = chars.iter().collect();
+        let t = t.trim_end();
+        t.ends_with('\\') && !t.ends_with("\\\\")
+    };
+    if *comment_continued {
+        *comment_continued = ends_continued;
+        return String::new();
+    }
+    let mut out: Vec<char> = Vec::new();
+    let mut i = 0;
+    let mut continued = false;
+    while i < chars.len() {
+        let c = chars[i];
+        match stack.last_mut() {
+            Some(TclFrame::Brace(depth)) => {
+                out.push(c);
+                i += 1;
+                if c == '\\' && chars.get(i).is_some_and(|n| matches!(n, '{' | '}' | '\\')) {
+                    out.push(chars[i]);
+                    i += 1;
+                } else if c == '{' {
+                    *depth += 1;
+                } else if c == '}' {
+                    *depth -= 1;
+                    if *depth == 0 {
+                        stack.pop();
+                        if let Some(TclFrame::Script { word_start, .. }) = stack.last_mut() {
+                            *word_start = false;
+                        }
+                    }
+                }
+            }
+            Some(TclFrame::Quote) => {
+                out.push(c);
+                i += 1;
+                if c == '\\' && i < chars.len() {
+                    out.push(chars[i]);
+                    i += 1;
+                } else if c == '"' {
+                    stack.pop();
+                    if let Some(TclFrame::Script { word_start, .. }) = stack.last_mut() {
+                        *word_start = false;
+                    }
+                } else if c == '[' {
+                    stack.push(TclFrame::Script {
+                        bracket: true,
+                        expect_command: true,
+                        word_start: true,
+                    });
+                } else if c == '$' && chars.get(i) == Some(&'{') {
+                    // ${name}: braces are the variable name,
+                    // not a brace word.
+                    while i < chars.len() {
+                        out.push(chars[i]);
+                        i += 1;
+                        if chars[i - 1] == '}' {
+                            break;
+                        }
+                    }
+                }
+            }
+            Some(TclFrame::Script {
+                bracket,
+                expect_command,
+                word_start,
+            }) => {
+                let (bracket, expect, at_word_start) = (*bracket, *expect_command, *word_start);
+                match c {
+                    c if c.is_whitespace() => {
+                        out.push(c);
+                        i += 1;
+                        *word_start = true;
+                    }
+                    ';' => {
+                        out.push(c);
+                        i += 1;
+                        *expect_command = true;
+                        *word_start = true;
+                    }
+                    '#' if expect => {
+                        *comment_continued = ends_continued;
+                        break;
+                    }
+                    '{' if at_word_start => {
+                        out.push(c);
+                        i += 1;
+                        *expect_command = false;
+                        stack.push(TclFrame::Brace(1));
+                    }
+                    '"' if at_word_start => {
+                        out.push(c);
+                        i += 1;
+                        *expect_command = false;
+                        stack.push(TclFrame::Quote);
+                    }
+                    '[' => {
+                        out.push(c);
+                        i += 1;
+                        *expect_command = false;
+                        *word_start = false;
+                        stack.push(TclFrame::Script {
+                            bracket: true,
+                            expect_command: true,
+                            word_start: true,
+                        });
+                    }
+                    ']' if bracket => {
+                        out.push(c);
+                        i += 1;
+                        stack.pop();
+                        if let Some(TclFrame::Script { word_start, .. }) = stack.last_mut() {
+                            *word_start = false;
+                        }
+                    }
+                    '\\' => {
+                        out.push(c);
+                        i += 1;
+                        if i < chars.len() {
+                            // Escaped char (\;, \#, \{, ...) is
+                            // literal, never a separator/marker.
+                            out.push(chars[i]);
+                            i += 1;
+                            *expect_command = false;
+                            *word_start = false;
+                        } else {
+                            // Backslash-newline is whitespace:
+                            // the command continues next line.
+                            continued = true;
+                            *word_start = true;
+                        }
+                    }
+                    '$' if chars.get(i + 1) == Some(&'{') => {
+                        out.push(c);
+                        i += 1;
+                        while i < chars.len() {
+                            out.push(chars[i]);
+                            i += 1;
+                            if chars[i - 1] == '}' {
+                                break;
+                            }
+                        }
+                        *expect_command = false;
+                        *word_start = false;
+                    }
+                    _ => {
+                        out.push(c);
+                        i += 1;
+                        *expect_command = false;
+                        *word_start = false;
+                    }
+                }
+            }
+            None => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    if !continued {
+        // A newline ends the current command (also inside
+        // a [...] substitution), unless a brace/quoted
+        // word is still open.
+        if let Some(TclFrame::Script {
+            expect_command,
+            word_start,
+            ..
+        }) = stack.last_mut()
+        {
+            *expect_command = true;
+            *word_start = true;
+        }
+    }
+    let verbatim = matches!(stack.last(), Some(TclFrame::Brace(_) | TclFrame::Quote));
+    let text: String = out.iter().collect();
+    if verbatim {
+        text
+    } else {
+        text.trim_end().to_string()
+    }
+}
+
 /// Code-aware minification preserving semantics: strips comments
 /// (string-aware for //, /* */, trailing #, markup `<!-- -->` and OCaml `(* *)`;
 /// JS regex literals, Rust raw strings, PHP heredocs, CSS
@@ -7949,6 +8160,15 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     // Zig: `//` line comments only (no block comments);
     // `\\` multiline-string lines are literal text.
     let zig_lang = lang_lower == "zig";
+    // Tcl: `#` comments only where a command is expected;
+    // brace/quoted words are verbatim across lines.
+    let tcl_lang = matches!(lang_lower.as_str(), "tcl" | "tk");
+    let mut tcl_stack: Vec<TclFrame> = vec![TclFrame::Script {
+        bracket: false,
+        expect_command: true,
+        word_start: true,
+    }];
+    let mut tcl_comment_continued = false;
     let mut q_block = false;
     // SAS: `* ... ;` / `%* ... ;` statement and `/* ... */`
     // block comments; markers in strings and DATALINES data
@@ -8546,6 +8766,20 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             }
             let stripped = strip_zig_comments(line);
             if stripped.trim().is_empty() {
+                continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if tcl_lang {
+            let was_verbatim = tcl_stack
+                .iter()
+                .any(|f| matches!(f, TclFrame::Brace(_) | TclFrame::Quote));
+            if line.trim().is_empty() && !was_verbatim {
+                continue;
+            }
+            let stripped = strip_tcl_comments(line, &mut tcl_stack, &mut tcl_comment_continued);
+            if stripped.trim().is_empty() && !was_verbatim {
                 continue;
             }
             out_lines.push(stripped);
@@ -12950,6 +13184,21 @@ mod tests {
         assert_eq!(
             minify_code(code, "zig"),
             "const std = @import(\"std\");\nconst s = \"keep // this \\\"q\\\"\";\nconst c = '/';\nconst @\"weird // name\" = 1;\nconst multi =\n    \\\\keep // this line\n    \\\\\n    \\\\and // this\n    ;\nconst x = a / b;\n"
+        );
+    }
+
+    #[test]
+    fn minify_tcl_comments_only_where_command_expected() {
+        // Tcl was an unknown language, so `#` comments were
+        // kept. They strip only where a command is expected
+        // (line start, after `;`, inside [...]); a `#`
+        // argument, markers in brace/quoted words spanning
+        // lines, ${name} and escaped \; stay, and a comment
+        // ending in a backslash swallows the next line.
+        let code = "# header \\\n  still comment\nset a 1 ;# tail\nset b \"# keep\" ; # tail\nset c foo # not a comment\nset d {# keep\n\n# also data}\nset e [expr {1 + 2} ;# inner\n]\nset f ${weird#name} \\; \\#x\nset g \"multi\n# keep\nline\"\n";
+        assert_eq!(
+            minify_code(code, "tcl"),
+            "set a 1 ;\nset b \"# keep\" ;\nset c foo # not a comment\nset d {# keep\n\n# also data}\nset e [expr {1 + 2} ;\n]\nset f ${weird#name} \\; \\#x\nset g \"multi\n# keep\nline\"\n"
         );
     }
 
