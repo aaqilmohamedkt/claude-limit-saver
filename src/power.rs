@@ -5535,6 +5535,164 @@ fn strip_idris_comments(line: &str, block: &mut usize, string_state: &mut u8) ->
     }
 }
 
+/// Strip PureScript comments: `--` line comments (`--|`
+/// doc comments too) and nested `{- ... -}` block
+/// comments (may span lines, `{-| ... -}` doc blocks
+/// included). A `--` only starts a comment at a token
+/// boundary when the dash run is not followed by an
+/// operator character, so a glued `a--b` stays code.
+/// Markers inside `"..."` strings (backslash escapes),
+/// `"""..."""` multi-line strings (verbatim, carried in
+/// `string_state` 2) and `'x'` character literals are
+/// content, and a `'` glued to a name (`x'`) is part of
+/// the name. `string_state`: 0 none, 1 plain, 2 triple.
+fn strip_purescript_comments(line: &str, block: &mut usize, string_state: &mut u8) -> String {
+    let started_block = *block > 0;
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<char> = Vec::new();
+    let mut i = 0;
+    let mut block_before_code = false;
+    while i < chars.len() {
+        if *block > 0 {
+            if chars[i..].starts_with(&['{', '-']) {
+                *block += 1;
+                i += 2;
+            } else if chars[i..].starts_with(&['-', '}']) {
+                *block -= 1;
+                i += 2;
+                if *block == 0
+                    && out.last().is_some_and(|c| !c.is_whitespace())
+                    && chars.get(i).is_some_and(|c| !c.is_whitespace())
+                {
+                    out.push(' ');
+                }
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if *string_state == 2 {
+            if chars[i..].starts_with(&['"', '"', '"']) {
+                out.extend(['"', '"', '"']);
+                i += 3;
+                *string_state = 0;
+            } else {
+                out.push(chars[i]);
+                i += 1;
+            }
+            continue;
+        }
+        if *string_state == 1 {
+            out.push(chars[i]);
+            if chars[i] == '\\' && i + 1 < chars.len() {
+                out.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            if chars[i] == '"' {
+                *string_state = 0;
+            }
+            i += 1;
+            continue;
+        }
+        if chars[i..].starts_with(&['{', '-']) {
+            if out.iter().all(|c| c.is_whitespace()) {
+                block_before_code = true;
+            }
+            *block = 1;
+            i += 2;
+            continue;
+        }
+        if chars[i..].starts_with(&['-', '-'])
+            && (i == 0
+                || chars[i - 1].is_whitespace()
+                || matches!(chars[i - 1], '(' | '[' | '{' | ',' | ';'))
+        {
+            // Dash run followed by an operator character is
+            // an operator; `--|` is a doc comment, so `|`
+            // still starts a comment.
+            let mut j = i;
+            while j < chars.len() && chars[j] == '-' {
+                j += 1;
+            }
+            let operator = chars.get(j).is_some_and(|c| {
+                matches!(
+                    c,
+                    '!' | '#'
+                        | '$'
+                        | '%'
+                        | '&'
+                        | '*'
+                        | '+'
+                        | '.'
+                        | '/'
+                        | '<'
+                        | '='
+                        | '>'
+                        | '?'
+                        | '@'
+                        | '\\'
+                        | '^'
+                        | '~'
+                        | ':'
+                )
+            });
+            if !operator {
+                break;
+            }
+        }
+        if chars[i..].starts_with(&['"', '"', '"']) {
+            out.extend(['"', '"', '"']);
+            i += 3;
+            *string_state = 2;
+            continue;
+        }
+        if chars[i] == '"' {
+            out.push('"');
+            i += 1;
+            *string_state = 1;
+            continue;
+        }
+        if chars[i] == '\''
+            && out
+                .last()
+                .is_none_or(|c| !(c.is_alphanumeric() || *c == '_' || *c == '\''))
+        {
+            // Character literal `'x'` / `'\n'`; a prime glued
+            // to a name (`x'`) never reaches here.
+            let close = if chars.get(i + 1) == Some(&'\\') {
+                (i + 2..usize::min(i + 12, chars.len()))
+                    .find(|&j| chars[j] == '\'' && !chars[j - 1].is_whitespace())
+            } else if chars.get(i + 2) == Some(&'\'') && chars.get(i + 1) != Some(&'\'') {
+                Some(i + 2)
+            } else {
+                None
+            };
+            if let Some(close) = close {
+                out.extend(&chars[i..=close]);
+                i = close + 1;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    // A plain PureScript string cannot span lines; do not
+    // let an unterminated one swallow the rest of the file.
+    if *string_state == 1 {
+        *string_state = 0;
+    }
+    let text: String = out.iter().collect();
+    if started_block && *string_state == 0 {
+        text.trim().to_string()
+    } else if block_before_code && *string_state == 0 && !text.trim().is_empty() {
+        let indent: String = line.chars().take_while(|c| c.is_whitespace()).collect();
+        format!("{}{}", indent, text.trim_start())
+    } else {
+        text.trim_end().to_string()
+    }
+}
+
 /// Strip a Roc `#` line comment (`##` doc comments too).
 /// Markers inside `"..."` strings (backslash escapes,
 /// `$(...)` interpolation kept verbatim) and
@@ -7304,6 +7462,12 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     // (incl. triple-quoted, interpolation) are content.
     let roc_lang = lang_lower == "roc";
     let mut roc_triple = false;
+    // PureScript: `--`/`--|` line and nested `{- -}`
+    // comments; strings (incl. triple) and char literals
+    // are content.
+    let purescript_lang = matches!(lang_lower.as_str(), "purescript" | "purs");
+    let mut purescript_block = 0usize;
+    let mut purescript_string = 0u8;
     let mut q_block = false;
     // SAS: `* ... ;` / `%* ... ;` statement and `/* ... */`
     // block comments; markers in strings and DATALINES data
@@ -7817,6 +7981,19 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             }
             let was_triple = idris_string == 2;
             let stripped = strip_idris_comments(line, &mut idris_block, &mut idris_string);
+            if stripped.trim().is_empty() && !was_triple {
+                continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if purescript_lang {
+            if line.trim().is_empty() && purescript_string != 2 {
+                continue;
+            }
+            let was_triple = purescript_string == 2;
+            let stripped =
+                strip_purescript_comments(line, &mut purescript_block, &mut purescript_string);
             if stripped.trim().is_empty() && !was_triple {
                 continue;
             }
@@ -12135,6 +12312,20 @@ mod tests {
         assert_eq!(
             minify_code(code, "idris"),
             "%default total\ninc : Nat -> Nat\ninc x' = x' + 1\ns = \"-- keep {- keep -} \\\"q\\\"\"\nc : Char\nc = '-'\ny = a b\nw = a --> b\nt = \"\"\"triple -- keep\n\nline {- keep -}\"\"\"\n"
+        );
+    }
+
+    #[test]
+    fn minify_purescript_comments_keep_strings() {
+        // PureScript was an unknown language, so `--` and
+        // `{- -}` comments were kept. They strip (doc forms
+        // too), while markers in strings, triple-quoted
+        // multi-line strings and char literals, name primes
+        // and a glued `a--b` are content.
+        let code = "--| Adds one\n-- header\n{- block\n{- nested -} still -}\ninc x' = x' + 1 --comment\ns = \"-- keep {- keep -} \\\"q\\\"\" -- tail\nc = '-'\ny = a{-tight-}b\nz = a--b\nt = \"\"\"triple -- keep\n\nline {- keep -}\"\"\" -- tail\n";
+        assert_eq!(
+            minify_code(code, "purescript"),
+            "inc x' = x' + 1\ns = \"-- keep {- keep -} \\\"q\\\"\"\nc = '-'\ny = a b\nz = a--b\nt = \"\"\"triple -- keep\n\nline {- keep -}\"\"\"\n"
         );
     }
 
