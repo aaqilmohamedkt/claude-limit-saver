@@ -7894,6 +7894,231 @@ fn strip_applescript_comments(line: &str, block: &mut usize, in_string: &mut boo
     }
 }
 
+/// One Nix parsing context. Nix has `#` line comments and
+/// non-nesting `/* ... */` block comments, plus two string
+/// forms that may span lines and interpolate `${ ... }`
+/// code (where comments work again): `"..."` with backslash
+/// escapes, and indented `''...''` where `''$`, `'''` and
+/// `''\x` are escapes, not the closer. Bare path, URI and
+/// `<...>` lookup-path literals are copied whole, so a `#`
+/// glued to one is kept rather than risking cutting a
+/// literal; a spaced `#` after them still comments. A `'`
+/// glued to an identifier (`x'`, `x''`) is part of the name,
+/// not an indented-string opener.
+enum NixFrame {
+    Block,
+    Str,
+    Indented,
+    /// `${ ... }` interpolation; value is brace depth.
+    Interp(usize),
+}
+
+fn nix_verbatim(stack: &[NixFrame]) -> bool {
+    stack
+        .iter()
+        .any(|f| matches!(f, NixFrame::Str | NixFrame::Indented))
+}
+
+fn strip_nix_comments(line: &str, stack: &mut Vec<NixFrame>) -> String {
+    let started_block = matches!(stack.last(), Some(NixFrame::Block));
+    let verbatim_start = nix_verbatim(stack);
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<char> = Vec::new();
+    let mut i = 0;
+    let mut block_before_code = false;
+    while i < chars.len() {
+        match stack.last_mut() {
+            Some(NixFrame::Block) => {
+                if chars[i..].starts_with(&['*', '/']) {
+                    stack.pop();
+                    i += 2;
+                    if out.last().is_some_and(|c| !c.is_whitespace())
+                        && chars.get(i).is_some_and(|c| !c.is_whitespace())
+                    {
+                        out.push(' ');
+                    }
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            Some(NixFrame::Str) => {
+                if chars[i] == '\\' && i + 1 < chars.len() {
+                    out.extend_from_slice(&chars[i..i + 2]);
+                    i += 2;
+                } else if chars[i..].starts_with(&['$', '{']) {
+                    out.extend_from_slice(&chars[i..i + 2]);
+                    i += 2;
+                    stack.push(NixFrame::Interp(1));
+                } else {
+                    out.push(chars[i]);
+                    if chars[i] == '"' {
+                        stack.pop();
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            Some(NixFrame::Indented) => {
+                if chars[i..].starts_with(&['\'', '\'']) {
+                    match chars.get(i + 2) {
+                        // ''$ / ''' / ''\x escapes, not the closer.
+                        Some('$' | '\'' | '\\') => {
+                            let take = if chars[i + 2] == '\\' && i + 3 < chars.len() {
+                                4
+                            } else {
+                                3.min(chars.len() - i)
+                            };
+                            out.extend_from_slice(&chars[i..i + take]);
+                            i += take;
+                        }
+                        _ => {
+                            out.extend_from_slice(&chars[i..i + 2]);
+                            i += 2;
+                            stack.pop();
+                        }
+                    }
+                } else if chars[i..].starts_with(&['$', '{']) {
+                    out.extend_from_slice(&chars[i..i + 2]);
+                    i += 2;
+                    stack.push(NixFrame::Interp(1));
+                } else {
+                    out.push(chars[i]);
+                    i += 1;
+                }
+                continue;
+            }
+            _ => {}
+        }
+        // Code context: top level, or inside `${ ... }`.
+        if chars[i] == '#' {
+            break;
+        }
+        if chars[i..].starts_with(&['/', '*']) {
+            if out.iter().all(|c| c.is_whitespace()) {
+                block_before_code = true;
+            }
+            stack.push(NixFrame::Block);
+            i += 2;
+            continue;
+        }
+        if chars[i] == '"' {
+            out.push('"');
+            i += 1;
+            stack.push(NixFrame::Str);
+            continue;
+        }
+        let prev_ident = out
+            .last()
+            .is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '\'' | '-'));
+        if chars[i..].starts_with(&['\'', '\'']) && !prev_ident {
+            out.extend_from_slice(&chars[i..i + 2]);
+            i += 2;
+            stack.push(NixFrame::Indented);
+            continue;
+        }
+        // Bare URI literal (`https://...`): copy whole so a
+        // glued `#fragment` or `/*` is never cut.
+        if !prev_ident && chars[i].is_ascii_alphabetic() {
+            let mut j = i;
+            while j < chars.len()
+                && (chars[j].is_ascii_alphanumeric() || matches!(chars[j], '.' | '+' | '-'))
+            {
+                j += 1;
+            }
+            if chars[j..].starts_with(&[':', '/', '/']) {
+                while i < chars.len()
+                    && (chars[i].is_ascii_alphanumeric()
+                        || matches!(
+                            chars[i],
+                            '%' | '/'
+                                | '?'
+                                | ':'
+                                | '@'
+                                | '&'
+                                | '='
+                                | '+'
+                                | '$'
+                                | ','
+                                | '_'
+                                | '.'
+                                | '!'
+                                | '~'
+                                | '*'
+                                | '\''
+                                | '('
+                                | ')'
+                                | '-'
+                                | '#'
+                        ))
+                {
+                    out.push(chars[i]);
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        // Bare path literal (`./x`, `../x`, `~/x`, `/x`) or
+        // lookup path (`<nixpkgs>`): copy whole. `//` is
+        // the update operator and a lone `/` is division.
+        let path_start = chars[i..].starts_with(&['.', '/'])
+            || chars[i..].starts_with(&['~', '/'])
+            || (chars[i] == '/'
+                && chars
+                    .get(i + 1)
+                    .is_some_and(|c| c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '~')));
+        if path_start {
+            while i < chars.len()
+                && (chars[i].is_alphanumeric()
+                    || matches!(chars[i], '.' | '_' | '-' | '+' | '~' | '/' | '#'))
+            {
+                out.push(chars[i]);
+                i += 1;
+            }
+            continue;
+        }
+        if chars[i] == '<' {
+            let mut j = i + 1;
+            while j < chars.len()
+                && (chars[j].is_alphanumeric() || matches!(chars[j], '.' | '_' | '-' | '+' | '/'))
+            {
+                j += 1;
+            }
+            if j > i + 1 && chars.get(j) == Some(&'>') {
+                out.extend_from_slice(&chars[i..=j]);
+                i = j + 1;
+                continue;
+            }
+        }
+        if let Some(NixFrame::Interp(depth)) = stack.last_mut() {
+            match chars[i] {
+                '{' => *depth += 1,
+                '}' => {
+                    *depth -= 1;
+                    if *depth == 0 {
+                        stack.pop();
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    let text: String = out.iter().collect();
+    if nix_verbatim(stack) {
+        // Trailing space on a string-content line is content.
+        text
+    } else if started_block && !verbatim_start {
+        text.trim().to_string()
+    } else if block_before_code && !verbatim_start && !text.trim().is_empty() {
+        let indent: String = line.chars().take_while(|c| c.is_whitespace()).collect();
+        format!("{}{}", indent, text.trim_start())
+    } else {
+        text.trim_end().to_string()
+    }
+}
+
 fn strip_zig_comments(line: &str) -> String {
     let chars: Vec<char> = line.chars().collect();
     let mut out: Vec<char> = Vec::new();
@@ -8564,6 +8789,11 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     let applescript_lang = matches!(lang_lower.as_str(), "applescript" | "osascript");
     let mut applescript_block = 0usize;
     let mut applescript_string = false;
+    // Nix: `#` line and non-nesting `/* ... */` block
+    // comments; markers in `"..."` / `''...''` strings,
+    // path/URI literals and identifier primes are content.
+    let nix_lang = lang_lower == "nix";
+    let mut nix_stack: Vec<NixFrame> = Vec::new();
     let mut q_block = false;
     // SAS: `* ... ;` / `%* ... ;` statement and `/* ... */`
     // block comments; markers in strings and DATALINES data
@@ -9205,6 +9435,18 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             let stripped =
                 strip_applescript_comments(line, &mut applescript_block, &mut applescript_string);
             if stripped.trim().is_empty() && !was_string {
+                continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if nix_lang {
+            let was_verbatim = nix_verbatim(&nix_stack);
+            if line.trim().is_empty() && !was_verbatim {
+                continue;
+            }
+            let stripped = strip_nix_comments(line, &mut nix_stack);
+            if stripped.trim().is_empty() && !was_verbatim {
                 continue;
             }
             out_lines.push(stripped);
@@ -13656,6 +13898,24 @@ mod tests {
         assert_eq!(
             minify_code(code, "applescript"),
             "set x to 1\nset y to 2\nset s to \"-- keep (* keep *) # \\\"q\\\"\"\nset m to \"multi\n-- keep\nline\"\nset |my -- var| to \u{ab}class -- keep\u{bb}\nset z to a b\nset w to \u{ac}\n    3\n"
+        );
+    }
+
+    #[test]
+    fn minify_nix_comments_keep_strings_and_paths() {
+        // Nix was an unknown language, so `#` comments were
+        // kept (only `/* ... */` stripped, via the C-like
+        // default). Both strip now (blocks do not nest),
+        // while markers in `"..."` and indented `''...''`
+        // strings (multi-line, blank lines verbatim,
+        // `''$`/`'''` escapes, `${ ... }` interpolation),
+        // path/URI/lookup literals and identifier primes
+        // (`x'`, `x''`) stay, and removing a block comment
+        // does not glue tokens.
+        let code = "# header\n{ pkgs ? import <nixpkgs> {} }: # tail\nlet\n  s = \"# keep /* keep */ ${pkgs.hello} # keep\"; # tail\n  t = ''\n    # keep /* keep */\n    ${pkgs.hello} ''$keep '''keep\n\n    line # keep\n  ''; # tail\n  p = ./foo/bar.nix; # tail\n  u = https://example.com/a#frag; # tail\n  x = 1; /* block\n     comment */ y = a/*glued*/b;\n  z = x' + x''; # tail\nin s\n";
+        assert_eq!(
+            minify_code(code, "nix"),
+            "{ pkgs ? import <nixpkgs> {} }:\nlet\n  s = \"# keep /* keep */ ${pkgs.hello} # keep\";\n  t = ''\n    # keep /* keep */\n    ${pkgs.hello} ''$keep '''keep\n\n    line # keep\n  '';\n  p = ./foo/bar.nix;\n  u = https://example.com/a#frag;\n  x = 1;\ny = a b;\n  z = x' + x'';\nin s\n"
         );
     }
 

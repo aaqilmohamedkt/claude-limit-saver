@@ -2206,3 +2206,22 @@ fn code_applescript_comments_inferred_from_extension() {
         "set x to 1\nset s to \"-- keep\"\nset y to 2\n"
     );
 }
+
+#[test]
+fn code_nix_comments_inferred_from_extension() {
+    // .nix infers Nix: `#`/`/* */` comments dropped,
+    // markers in strings and path literals kept.
+    let path = std::env::temp_dir().join("clsaver-nix-test.nix");
+    std::fs::write(
+        &path,
+        "# header\n{ pkgs }: # tail\nlet s = \"# keep\"; p = ./foo.nix; /* block */ x = 1; in x\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "{ pkgs }:\nlet s = \"# keep\"; p = ./foo.nix;  x = 1; in x\n"
+    );
+}

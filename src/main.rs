@@ -506,6 +506,7 @@ fn lang_of(args: &[String], text: &str) -> String {
             "tcl" | "tk" => Some("tcl"),
             "bat" | "cmd" => Some("batch"),
             "applescript" => Some("applescript"),
+            "nix" => Some("nix"),
             "sas" => Some("sas"),
             "do" | "ado" | "mata" => Some("stata"),
             "jl" => Some("julia"),
