@@ -5842,6 +5842,77 @@ fn strip_lean_comments(
     }
 }
 
+/// Strip Coq/Rocq nested `(* ... *)` comments (depth in
+/// `block`, may span lines). Markers inside `"..."`
+/// strings are content; a doubled `""` is an escaped
+/// quote, and strings may span lines (carried in
+/// `in_string`). Identifiers may end in primes (`x'`).
+fn strip_coq_comments(line: &str, block: &mut usize, in_string: &mut bool) -> String {
+    let started_block = *block > 0;
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<char> = Vec::new();
+    let mut i = 0;
+    let mut block_before_code = false;
+    while i < chars.len() {
+        if *block > 0 {
+            if chars[i..].starts_with(&['(', '*']) {
+                *block += 1;
+                i += 2;
+            } else if chars[i..].starts_with(&['*', ')']) {
+                *block -= 1;
+                i += 2;
+                if *block == 0
+                    && out.last().is_some_and(|c| !c.is_whitespace())
+                    && chars.get(i).is_some_and(|c| !c.is_whitespace())
+                {
+                    out.push(' ');
+                }
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if *in_string {
+            out.push(chars[i]);
+            if chars[i] == '"' {
+                if chars.get(i + 1) == Some(&'"') {
+                    out.push('"');
+                    i += 2;
+                    continue;
+                }
+                *in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if chars[i..].starts_with(&['(', '*']) {
+            if out.iter().all(|c| c.is_whitespace()) {
+                block_before_code = true;
+            }
+            *block = 1;
+            i += 2;
+            continue;
+        }
+        if chars[i] == '"' {
+            out.push('"');
+            i += 1;
+            *in_string = true;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    let text: String = out.iter().collect();
+    if started_block && !*in_string {
+        text.trim().to_string()
+    } else if block_before_code && !*in_string && !text.trim().is_empty() {
+        let indent: String = line.chars().take_while(|c| c.is_whitespace()).collect();
+        format!("{}{}", indent, text.trim_start())
+    } else {
+        text.trim_end().to_string()
+    }
+}
+
 /// Strip a Roc `#` line comment (`##` doc comments too).
 /// Markers inside `"..."` strings (backslash escapes,
 /// `$(...)` interpolation kept verbatim) and
@@ -7624,6 +7695,12 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     let mut lean_block = 0usize;
     let mut lean_string = 0u8;
     let mut lean_raw_hashes = 0usize;
+    // Coq/Rocq: nested `(* ... *)` comments; markers in
+    // strings (`""` is an escaped quote) are content.
+    // `.v` is also Verilog, so it is not inferred.
+    let coq_lang = matches!(lang_lower.as_str(), "coq" | "rocq");
+    let mut coq_block = 0usize;
+    let mut coq_string = false;
     let mut q_block = false;
     // SAS: `* ... ;` / `%* ... ;` statement and `/* ... */`
     // block comments; markers in strings and DATALINES data
@@ -8167,6 +8244,18 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 &mut lean_string,
                 &mut lean_raw_hashes,
             );
+            if stripped.trim().is_empty() && !was_string {
+                continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if coq_lang {
+            if line.trim().is_empty() && !coq_string {
+                continue;
+            }
+            let was_string = coq_string;
+            let stripped = strip_coq_comments(line, &mut coq_block, &mut coq_string);
             if stripped.trim().is_empty() && !was_string {
                 continue;
             }
@@ -12513,6 +12602,20 @@ mod tests {
         assert_eq!(
             minify_code(code, "lean"),
             "def inc (x' : Nat) : Nat := x' + 1\ndef s := \"-- keep /- keep -/ \\\"q\\\"\"\ndef c : Char := '-'\ndef y := a b\ndef «odd -- name» := 1\ndef t := r#\"raw -- keep \" still\"#\n"
+        );
+    }
+
+    #[test]
+    fn minify_coq_comments_keep_strings() {
+        // Coq/Rocq was an unknown language, so nested
+        // `(* ... *)` comments were kept. They strip,
+        // while markers in strings (`""` escaped quote,
+        // multi-line bodies) and name primes are content,
+        // and removing a comment must not glue tokens.
+        let code = "(* header\n(* nested *) still *)\nDefinition inc (x' : nat) := x' + 1. (* tail *)\nDefinition s := \"(* keep *) \"\"q\"\"\". (* tail *)\nDefinition y := a(*tight*)b.\nDefinition t := \"line one\n\n(* keep *)\". (* tail *)\n";
+        assert_eq!(
+            minify_code(code, "coq"),
+            "Definition inc (x' : nat) := x' + 1.\nDefinition s := \"(* keep *) \"\"q\"\"\".\nDefinition y := a b.\nDefinition t := \"line one\n\n(* keep *)\".\n"
         );
     }
 

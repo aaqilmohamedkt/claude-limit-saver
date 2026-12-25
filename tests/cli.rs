@@ -2055,6 +2055,26 @@ fn code_lean_comments_inferred_from_extension() {
 }
 
 #[test]
+fn code_coq_comments_via_lang_flag() {
+    // .v is also Verilog, so Coq is selected with
+    // --lang coq: nested `(* ... *)` comments dropped,
+    // string markers kept.
+    let path = std::env::temp_dir().join("clsaver-coq-test.v");
+    std::fs::write(
+        &path,
+        "(* header *)\nDefinition s := \"(* keep *)\". (* tail *)\n(* block *) Definition y := 1.\n",
+    )
+    .unwrap();
+    let out = run(&["code", "--lang", "coq", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "Definition s := \"(* keep *)\".\nDefinition y := 1.\n"
+    );
+}
+
+#[test]
 fn code_roc_comments_inferred_from_extension() {
     // .roc infers Roc: `#`/`##` comments dropped,
     // string markers kept.
