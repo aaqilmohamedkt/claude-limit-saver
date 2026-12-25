@@ -5913,6 +5913,125 @@ fn strip_coq_comments(line: &str, block: &mut usize, in_string: &mut bool) -> St
     }
 }
 
+/// Strip Isabelle nested `(* ... *)` comments (depth in
+/// `block`, may span lines). Markers inside `"..."`
+/// strings (backslash escapes, may span lines, carried
+/// in `in_string`), `\<open>...\<close>` cartouches
+/// (nesting depth in `cartouche`) and old `{* ... *}`
+/// verbatim text (carried in `verbatim`) are content.
+fn strip_isabelle_comments(
+    line: &str,
+    block: &mut usize,
+    in_string: &mut bool,
+    cartouche: &mut usize,
+    verbatim: &mut bool,
+) -> String {
+    let started_block = *block > 0;
+    let chars: Vec<char> = line.chars().collect();
+    let open: Vec<char> = "\\<open>".chars().collect();
+    let close: Vec<char> = "\\<close>".chars().collect();
+    let mut out: Vec<char> = Vec::new();
+    let mut i = 0;
+    let mut block_before_code = false;
+    while i < chars.len() {
+        if *block > 0 {
+            if chars[i..].starts_with(&['(', '*']) {
+                *block += 1;
+                i += 2;
+            } else if chars[i..].starts_with(&['*', ')']) {
+                *block -= 1;
+                i += 2;
+                if *block == 0
+                    && out.last().is_some_and(|c| !c.is_whitespace())
+                    && chars.get(i).is_some_and(|c| !c.is_whitespace())
+                {
+                    out.push(' ');
+                }
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if *in_string {
+            out.push(chars[i]);
+            if chars[i] == '\\' && i + 1 < chars.len() {
+                out.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            if chars[i] == '"' {
+                *in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if *cartouche > 0 {
+            if chars[i..].starts_with(&open) {
+                *cartouche += 1;
+                out.extend(&open);
+                i += open.len();
+            } else if chars[i..].starts_with(&close) {
+                *cartouche -= 1;
+                out.extend(&close);
+                i += close.len();
+            } else {
+                out.push(chars[i]);
+                i += 1;
+            }
+            continue;
+        }
+        if *verbatim {
+            if chars[i..].starts_with(&['*', '}']) {
+                out.extend(['*', '}']);
+                i += 2;
+                *verbatim = false;
+            } else {
+                out.push(chars[i]);
+                i += 1;
+            }
+            continue;
+        }
+        if chars[i..].starts_with(&['(', '*']) {
+            if out.iter().all(|c| c.is_whitespace()) {
+                block_before_code = true;
+            }
+            *block = 1;
+            i += 2;
+            continue;
+        }
+        if chars[i..].starts_with(&open) {
+            out.extend(&open);
+            i += open.len();
+            *cartouche = 1;
+            continue;
+        }
+        if chars[i..].starts_with(&['{', '*']) {
+            out.extend(['{', '*']);
+            i += 2;
+            *verbatim = true;
+            continue;
+        }
+        if chars[i] == '"' {
+            out.push('"');
+            i += 1;
+            *in_string = true;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    let verbatim_now = *in_string || *cartouche > 0 || *verbatim;
+    let text: String = out.iter().collect();
+    if started_block && !verbatim_now {
+        text.trim().to_string()
+    } else if block_before_code && !verbatim_now && !text.trim().is_empty() {
+        let indent: String = line.chars().take_while(|c| c.is_whitespace()).collect();
+        format!("{}{}", indent, text.trim_start())
+    } else {
+        text.trim_end().to_string()
+    }
+}
+
 /// Strip a Roc `#` line comment (`##` doc comments too).
 /// Markers inside `"..."` strings (backslash escapes,
 /// `$(...)` interpolation kept verbatim) and
@@ -7701,6 +7820,14 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     let coq_lang = matches!(lang_lower.as_str(), "coq" | "rocq");
     let mut coq_block = 0usize;
     let mut coq_string = false;
+    // Isabelle: nested `(* ... *)` comments; markers in
+    // strings, `\<open>...\<close>` cartouches and
+    // `{* ... *}` verbatim text are content.
+    let isabelle_lang = matches!(lang_lower.as_str(), "isabelle" | "thy");
+    let mut isabelle_block = 0usize;
+    let mut isabelle_string = false;
+    let mut isabelle_cartouche = 0usize;
+    let mut isabelle_verbatim = false;
     let mut q_block = false;
     // SAS: `* ... ;` / `%* ... ;` statement and `/* ... */`
     // block comments; markers in strings and DATALINES data
@@ -8257,6 +8384,24 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             let was_string = coq_string;
             let stripped = strip_coq_comments(line, &mut coq_block, &mut coq_string);
             if stripped.trim().is_empty() && !was_string {
+                continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if isabelle_lang {
+            let was_verbatim = isabelle_string || isabelle_cartouche > 0 || isabelle_verbatim;
+            if line.trim().is_empty() && !was_verbatim {
+                continue;
+            }
+            let stripped = strip_isabelle_comments(
+                line,
+                &mut isabelle_block,
+                &mut isabelle_string,
+                &mut isabelle_cartouche,
+                &mut isabelle_verbatim,
+            );
+            if stripped.trim().is_empty() && !was_verbatim {
                 continue;
             }
             out_lines.push(stripped);
@@ -12616,6 +12761,21 @@ mod tests {
         assert_eq!(
             minify_code(code, "coq"),
             "Definition inc (x' : nat) := x' + 1.\nDefinition s := \"(* keep *) \"\"q\"\"\".\nDefinition y := a b.\nDefinition t := \"line one\n\n(* keep *)\".\n"
+        );
+    }
+
+    #[test]
+    fn minify_isabelle_comments_keep_cartouches() {
+        // Isabelle was an unknown language, so nested
+        // `(* ... *)` comments were kept. They strip,
+        // while markers in strings, `\<open>...\<close>`
+        // cartouches (nested, multi-line bodies verbatim)
+        // and `{* ... *}` verbatim text are content, and
+        // removing a comment must not glue tokens.
+        let code = "(* header\n(* nested *) still *)\ntheory Demo imports Main begin (* tail *)\ndefinition s :: \"nat \\<Rightarrow> nat\" where \"s x = x + 1\" (* tail *)\ntext \\<open>Some (* keep *) \\<open>inner\\<close> text\n\nmore (* keep *)\\<close> (* tail *)\nML {* val s = \"(* keep *)\" *} (* tail *)\ndefinition y = a(*tight*)b\nend\n";
+        assert_eq!(
+            minify_code(code, "isabelle"),
+            "theory Demo imports Main begin\ndefinition s :: \"nat \\<Rightarrow> nat\" where \"s x = x + 1\"\ntext \\<open>Some (* keep *) \\<open>inner\\<close> text\n\nmore (* keep *)\\<close>\nML {* val s = \"(* keep *)\" *}\ndefinition y = a b\nend\n"
         );
     }
 

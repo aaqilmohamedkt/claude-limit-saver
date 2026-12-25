@@ -500,6 +500,7 @@ fn lang_of(args: &[String], text: &str) -> String {
             "roc" => Some("roc"),
             "purs" => Some("purescript"),
             "lean" => Some("lean"),
+            "thy" => Some("isabelle"),
             "sas" => Some("sas"),
             "do" | "ado" | "mata" => Some("stata"),
             "jl" => Some("julia"),

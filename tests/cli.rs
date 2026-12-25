@@ -2075,6 +2075,25 @@ fn code_coq_comments_via_lang_flag() {
 }
 
 #[test]
+fn code_isabelle_comments_inferred_from_extension() {
+    // .thy infers Isabelle: nested `(* ... *)` comments
+    // dropped, cartouche markers kept.
+    let path = std::env::temp_dir().join("clsaver-isabelle-test.thy");
+    std::fs::write(
+        &path,
+        "(* header *)\ntheory Demo imports Main begin\ntext \\<open>(* keep *)\\<close> (* tail *)\nend\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "theory Demo imports Main begin\ntext \\<open>(* keep *)\\<close>\nend\n"
+    );
+}
+
+#[test]
 fn code_roc_comments_inferred_from_extension() {
     // .roc infers Roc: `#`/`##` comments dropped,
     // string markers kept.
