@@ -6736,6 +6736,97 @@ fn strip_ejs_comments(line: &str, state: &mut EjsState) -> String {
     out.iter().collect::<String>().trim_end().to_string()
 }
 
+/// ERB template state carried across lines: inside a
+/// `<%# ... %>` comment, inside a `<% ... %>` tag, or
+/// inside a Ruby string within one.
+#[derive(Default)]
+struct ErbState {
+    comment: bool,
+    in_tag: bool,
+    string: Option<char>,
+}
+
+/// Strip ERB `<%# ... %>` comments (including multi-line
+/// and `-%>` trim closers). Markers inside Ruby strings
+/// within `<% ... %>` / `<%= ... %>` / `<%- ... %>` tags,
+/// after a literal `<%%` or `%%>`, and in a Ruby `#`
+/// comment inside a tag are literal text and kept
+/// verbatim. Removing a comment does not insert a space:
+/// `a<%# c %>b` renders as `ab`. HTML `<!-- -->` comments
+/// render, so they stay.
+fn strip_erb_comments(line: &str, state: &mut ErbState) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<char> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if state.comment {
+            if chars[i..].starts_with(&['%', '>']) {
+                state.comment = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(quote) = state.string {
+            out.push(chars[i]);
+            if chars[i] == '\\' && i + 1 < chars.len() {
+                out.push(chars[i + 1]);
+                i += 2;
+            } else {
+                if chars[i] == quote {
+                    state.string = None;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if state.in_tag {
+            if chars[i..].starts_with(&['%', '>']) {
+                out.extend(['%', '>']);
+                i += 2;
+                state.in_tag = false;
+            } else if chars[i] == '#' {
+                // Ruby line comment: copy verbatim so an
+                // apostrophe cannot open a string, but a
+                // `%>` still closes the tag.
+                while i < chars.len() && !chars[i..].starts_with(&['%', '>']) {
+                    out.push(chars[i]);
+                    i += 1;
+                }
+            } else if matches!(chars[i], '"' | '\'' | '`') {
+                state.string = Some(chars[i]);
+                out.push(chars[i]);
+                i += 1;
+            } else {
+                out.push(chars[i]);
+                i += 1;
+            }
+            continue;
+        }
+        if chars[i..].starts_with(&['<', '%', '#']) {
+            state.comment = true;
+            i += 3;
+            continue;
+        }
+        // `<%%` and `%%>` are literal `<%` / `%>`.
+        if chars[i..].starts_with(&['<', '%', '%']) || chars[i..].starts_with(&['%', '%', '>']) {
+            out.extend(&chars[i..i + 3]);
+            i += 3;
+            continue;
+        }
+        if chars[i..].starts_with(&['<', '%']) {
+            state.in_tag = true;
+            out.extend(['<', '%']);
+            i += 2;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out.iter().collect::<String>().trim_end().to_string()
+}
+
 /// JSP template state carried across lines: inside a
 /// `<%-- ... --%>` comment, inside a `<% ... %>` scriptlet
 /// (or a string / text block / Java comment within one), or
@@ -9944,6 +10035,10 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     // EL strings and after a literal `<\%` are literal.
     let jsp_lang = lang_lower == "jsp";
     let mut jsp_state = JspState::default();
+    // ERB: `<%# ... %>` comments; markers in Ruby tag
+    // strings and after a literal `<%%` are literal text.
+    let erb_lang = matches!(lang_lower.as_str(), "erb" | "rhtml");
+    let mut erb_state = ErbState::default();
     let mut q_block = false;
     // SAS: `* ... ;` / `%* ... ;` statement and `/* ... */`
     // block comments; markers in strings and DATALINES data
@@ -10699,6 +10794,18 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 continue;
             }
             let stripped = strip_jsp_comments(line, &mut jsp_state);
+            if stripped.trim().is_empty() && !was_verbatim {
+                continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if erb_lang {
+            let was_verbatim = erb_state.string.is_some();
+            if line.trim().is_empty() && !was_verbatim {
+                continue;
+            }
+            let stripped = strip_erb_comments(line, &mut erb_state);
             if stripped.trim().is_empty() && !was_verbatim {
                 continue;
             }
@@ -15290,6 +15397,21 @@ mod tests {
         assert_eq!(
             minify_code(code, "jsp"),
             "<h1><%= title %></h1>\n<p><%= \"<%-- keep\" %> <% String s = \"<%--\"; char c = '%'; %></p>\n<% /* don't */ int x = 1; // tail\n%>\n${\"<%-- keep\"} \\${literal}\n<\\%-- literal --%>\n<!-- html -->\nab\n"
+        );
+    }
+
+    #[test]
+    fn minify_erb_comments_keep_strings_and_literal() {
+        // ERB was an unknown language, so `<%# %>`
+        // comments were kept. They strip (multi-line and
+        // `-%>` trim closers too), while markers in Ruby
+        // tag strings, Ruby `#` comments and after a
+        // literal `<%%`/`%%>` are literal text, HTML
+        // comments stay, and removal inserts no space.
+        let code = "<%# header %>\n<h1><%= title %></h1> <%# tail -%>\n<%# multi\nline %>\n<p><%= \"<%# keep\" %> <%- '<%# keep' %></p>\n<% x = 1 # don't <%# keep %>\n<%%# literal %%>\n<!-- html -->\na<%# glued %>b\n";
+        assert_eq!(
+            minify_code(code, "erb"),
+            "<h1><%= title %></h1>\n<p><%= \"<%# keep\" %> <%- '<%# keep' %></p>\n<% x = 1 # don't <%# keep %>\n<%%# literal %%>\n<!-- html -->\nab\n"
         );
     }
 

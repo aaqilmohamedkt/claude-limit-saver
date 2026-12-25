@@ -2377,3 +2377,22 @@ fn code_jsp_comments_inferred_from_extension() {
         "<h1><%= title %></h1>\n<p><%= \"<%-- keep\" %></p>\n"
     );
 }
+
+#[test]
+fn code_erb_comments_inferred_from_extension() {
+    // .erb infers ERB: `<%# %>` comments dropped,
+    // markers in Ruby tag strings kept.
+    let path = std::env::temp_dir().join("clsaver-erb-test.erb");
+    std::fs::write(
+        &path,
+        "<%# header %>\n<h1><%= title %></h1> <%# tail %>\n<p><%= \"<%# keep\" %></p>\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "<h1><%= title %></h1>\n<p><%= \"<%# keep\" %></p>\n"
+    );
+}
