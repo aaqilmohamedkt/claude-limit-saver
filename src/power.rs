@@ -6194,6 +6194,135 @@ fn strip_gdscript_comments(line: &str, triple: &mut Option<(char, bool)>) -> Str
     out.iter().collect::<String>().trim_end().to_string()
 }
 
+/// Jinja template state carried across lines: inside a
+/// `{# ... #}` comment, inside a `{% raw %}` (or Django
+/// `{% verbatim %}`) block whose body is literal text,
+/// inside a `{{ ... }}` / `{% ... %}` tag (with the tag
+/// text so far, to spot `raw`/`verbatim`), or inside a
+/// string within a tag.
+#[derive(Default)]
+struct JinjaState {
+    comment: bool,
+    raw: bool,
+    tag: Option<char>,
+    tag_text: String,
+    string: Option<char>,
+}
+
+/// Strip Jinja `{# ... #}` comments (including multi-line
+/// and whitespace-control `{#- ... -#}`). Markers inside
+/// strings within `{{ ... }}` / `{% ... %}` tags and
+/// inside `{% raw %}...{% endraw %}` bodies are literal
+/// text and kept verbatim. Removing a comment does not
+/// insert a space: `a{# c #}b` renders as `ab`.
+fn strip_jinja_comments(line: &str, state: &mut JinjaState) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<char> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if state.comment {
+            if chars[i..].starts_with(&['#', '}']) {
+                state.comment = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if state.raw {
+            if chars[i..].starts_with(&['{', '%']) {
+                if let Some(end) = find_tag_end(&chars, i + 2) {
+                    let inner: String = chars[i + 2..end].iter().collect();
+                    let word = inner.trim().trim_matches(['-', '+']).trim();
+                    if word == "endraw" || word == "endverbatim" {
+                        out.extend(&chars[i..end + 2]);
+                        i = end + 2;
+                        state.raw = false;
+                        continue;
+                    }
+                }
+            }
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        if let Some(quote) = state.string {
+            out.push(chars[i]);
+            if chars[i] == '\\' && i + 1 < chars.len() {
+                out.push(chars[i + 1]);
+                i += 2;
+            } else {
+                if chars[i] == quote {
+                    state.string = None;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(close) = state.tag {
+            if matches!(chars[i], '"' | '\'') {
+                state.string = Some(chars[i]);
+                state.tag_text.push(chars[i]);
+                out.push(chars[i]);
+                i += 1;
+                continue;
+            }
+            if chars[i..].starts_with(&[close, '}']) {
+                out.extend([close, '}']);
+                i += 2;
+                let word = state
+                    .tag_text
+                    .trim()
+                    .trim_matches(['-', '+'])
+                    .trim()
+                    .to_string();
+                state.tag = None;
+                state.tag_text.clear();
+                if close == '%' && (word == "raw" || word == "verbatim") {
+                    state.raw = true;
+                }
+                continue;
+            }
+            state.tag_text.push(chars[i]);
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        if chars[i..].starts_with(&['{', '#']) {
+            state.comment = true;
+            i += 2;
+            // Whitespace-control / keep-space markers.
+            if i < chars.len() && matches!(chars[i], '-' | '+') {
+                i += 1;
+            }
+            continue;
+        }
+        if chars[i..].starts_with(&['{', '{']) || chars[i..].starts_with(&['{', '%']) {
+            state.tag = Some(if chars[i + 1] == '{' { '}' } else { '%' });
+            state.tag_text.clear();
+            out.extend([chars[i], chars[i + 1]]);
+            i += 2;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out.iter().collect::<String>().trim_end().to_string()
+}
+
+/// Index of the `%}` closing a `{%` tag opened before
+/// `start`, or None if the tag does not close on this line.
+fn find_tag_end(chars: &[char], start: usize) -> Option<usize> {
+    let mut i = start;
+    while i + 1 < chars.len() {
+        if chars[i] == '%' && chars[i + 1] == '}' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Strip a Roc `#` line comment (`##` doc comments too).
 /// Markers inside `"..."` strings (backslash escapes,
 /// `$(...)` interpolation kept verbatim) and
@@ -8889,6 +9018,10 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     // StringName/NodePath) are content.
     let gdscript_lang = matches!(lang_lower.as_str(), "gdscript" | "gd");
     let mut gdscript_triple: Option<(char, bool)> = None;
+    // Jinja: `{# ... #}` comments; markers in tag strings
+    // and `{% raw %}` bodies are literal text.
+    let jinja_lang = matches!(lang_lower.as_str(), "jinja" | "jinja2");
+    let mut jinja_state = JinjaState::default();
     let mut q_block = false;
     // SAS: `* ... ;` / `%* ... ;` statement and `/* ... */`
     // block comments; markers in strings and DATALINES data
@@ -9554,6 +9687,18 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             let was_triple = gdscript_triple.is_some();
             let stripped = strip_gdscript_comments(line, &mut gdscript_triple);
             if stripped.trim().is_empty() && !was_triple {
+                continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if jinja_lang {
+            let was_verbatim = jinja_state.raw || jinja_state.string.is_some();
+            if line.trim().is_empty() && !was_verbatim {
+                continue;
+            }
+            let stripped = strip_jinja_comments(line, &mut jinja_state);
+            if stripped.trim().is_empty() && !was_verbatim {
                 continue;
             }
             out_lines.push(stripped);
@@ -14040,6 +14185,20 @@ mod tests {
         assert_eq!(
             minify_code(code, "gdscript"),
             "extends Node\n@export var hp := 10\nvar s = \"# keep \\\"q\\\" # keep\"\nvar r = r\"raw # keep \\\"\nvar n = &\"name # keep\"\nvar p = ^\"Path/#keep\"\nvar node = $Sprite\nvar hud = %HUD\nvar t = \"\"\"triple # keep\n\nline # keep\"\"\"\nvar u = 'single # keep'\nvar v = 1\n"
+        );
+    }
+
+    #[test]
+    fn minify_jinja_comments_keep_raw_and_strings() {
+        // Jinja was an unknown language, so `{# ... #}`
+        // comments were kept. They strip (multi-line and
+        // whitespace-control forms too), while markers in
+        // tag strings and `{% raw %}` bodies are literal
+        // text, and removal inserts no space.
+        let code = "{# header #}\n<h1>{{ title }}</h1> {# tail #}\n{#- multi\nline -#}\n{% set x = \"{# keep\" %} {{ '{# keep' }}\n{% raw %}{# keep #}{{ x }}{% endraw %}\na{# glued #}b\n{% verbatim %}{# keep #}{% endverbatim %}\n";
+        assert_eq!(
+            minify_code(code, "jinja"),
+            "<h1>{{ title }}</h1>\n{% set x = \"{# keep\" %} {{ '{# keep' }}\n{% raw %}{# keep #}{{ x }}{% endraw %}\nab\n{% verbatim %}{# keep #}{% endverbatim %}\n"
         );
     }
 

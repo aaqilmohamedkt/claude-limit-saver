@@ -508,6 +508,7 @@ fn lang_of(args: &[String], text: &str) -> String {
             "applescript" => Some("applescript"),
             "nix" => Some("nix"),
             "gd" => Some("gdscript"),
+            "jinja" | "jinja2" | "j2" => Some("jinja"),
             "sas" => Some("sas"),
             "do" | "ado" | "mata" => Some("stata"),
             "jl" => Some("julia"),

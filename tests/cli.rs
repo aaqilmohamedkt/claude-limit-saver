@@ -2227,6 +2227,25 @@ fn code_nix_comments_inferred_from_extension() {
 }
 
 #[test]
+fn code_jinja_comments_inferred_from_extension() {
+    // .j2 infers Jinja: `{# #}` comments dropped, markers
+    // in tag strings kept.
+    let path = std::env::temp_dir().join("clsaver-jinja-test.j2");
+    std::fs::write(
+        &path,
+        "{# header #}\n<h1>{{ title }}</h1> {# tail #}\n{% set x = \"{# keep\" %}\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "<h1>{{ title }}</h1>\n{% set x = \"{# keep\" %}\n"
+    );
+}
+
+#[test]
 fn code_gdscript_comments_inferred_from_extension() {
     // .gd infers GDScript: `#`/`##` comments dropped,
     // markers in strings kept.
