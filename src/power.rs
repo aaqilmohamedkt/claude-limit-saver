@@ -6950,6 +6950,129 @@ fn strip_freemarker_comments(line: &str, state: &mut FreemarkerState) -> String 
     out.iter().collect::<String>().trim_end().to_string()
 }
 
+/// Smarty template state carried across lines: inside a
+/// `{* ... *}` comment, inside a `{literal}` / `{php}`
+/// body whose text is literal, inside a `{ ... }` tag
+/// (with its text so far, to spot `literal`/`php`), or
+/// inside a string within a tag.
+#[derive(Default)]
+struct SmartyState {
+    comment: bool,
+    literal: Option<&'static str>, // closing tag
+    tag: bool,
+    tag_depth: usize,
+    tag_text: String,
+    string: Option<char>,
+}
+
+/// Strip Smarty `{* ... *}` comments (including
+/// multi-line). Markers inside strings within `{ ... }`
+/// tags and inside `{literal}...{/literal}` (or legacy
+/// `{php}...{/php}`) bodies are literal text and kept
+/// verbatim. A `{` followed by whitespace or other
+/// non-tag text (CSS/JS braces) is not a Smarty tag.
+/// Removing a comment does not insert a space:
+/// `a{* c *}b` renders as `ab`. HTML `<!-- -->`
+/// comments render, so they stay.
+fn strip_smarty_comments(line: &str, state: &mut SmartyState) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<char> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if state.comment {
+            if chars[i..].starts_with(&['*', '}']) {
+                state.comment = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(close) = state.literal {
+            let pat: Vec<char> = close.chars().collect();
+            if chars[i..].starts_with(&pat) {
+                out.extend(&pat);
+                i += pat.len();
+                state.literal = None;
+            } else {
+                out.push(chars[i]);
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(quote) = state.string {
+            out.push(chars[i]);
+            if chars[i] == '\\' && i + 1 < chars.len() {
+                out.push(chars[i + 1]);
+                i += 2;
+            } else {
+                if chars[i] == quote {
+                    state.string = None;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if state.tag {
+            match chars[i] {
+                '"' | '\'' => {
+                    state.string = Some(chars[i]);
+                    state.tag_text.push(chars[i]);
+                }
+                '{' => {
+                    state.tag_depth += 1;
+                    state.tag_text.push(chars[i]);
+                }
+                '}' => {
+                    if state.tag_depth > 0 {
+                        state.tag_depth -= 1;
+                        state.tag_text.push(chars[i]);
+                    } else {
+                        out.push(chars[i]);
+                        i += 1;
+                        let word = state.tag_text.trim().to_string();
+                        state.tag = false;
+                        state.tag_text.clear();
+                        if word == "literal" {
+                            state.literal = Some("{/literal}");
+                        } else if word == "php" {
+                            state.literal = Some("{/php}");
+                        }
+                        continue;
+                    }
+                }
+                _ => state.tag_text.push(chars[i]),
+            }
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        if chars[i..].starts_with(&['{', '*']) {
+            state.comment = true;
+            i += 2;
+            continue;
+        }
+        // A Smarty tag starts with `{` directly followed
+        // by a variable, name, closing slash, quote or
+        // digit; `{ ` (CSS/JS) is literal text.
+        if chars[i] == '{'
+            && chars.get(i + 1).is_some_and(|c| {
+                c.is_ascii_alphanumeric() || matches!(c, '$' | '/' | '#' | '"' | '\'')
+            })
+        {
+            state.tag = true;
+            state.tag_depth = 0;
+            state.tag_text.clear();
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out.iter().collect::<String>().trim_end().to_string()
+}
+
 /// Strip a Roc `#` line comment (`##` doc comments too).
 /// Markers inside `"..."` strings (backslash escapes,
 /// `$(...)` interpolation kept verbatim) and
@@ -9666,6 +9789,10 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     // are literal text.
     let freemarker_lang = matches!(lang_lower.as_str(), "freemarker" | "ftl");
     let mut freemarker_state = FreemarkerState::default();
+    // Smarty: `{* ... *}` comments; markers in tag strings
+    // and {literal} bodies are literal text.
+    let smarty_lang = lang_lower == "smarty";
+    let mut smarty_state = SmartyState::default();
     let mut q_block = false;
     // SAS: `* ... ;` / `%* ... ;` statement and `/* ... */`
     // block comments; markers in strings and DATALINES data
@@ -10394,6 +10521,18 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 continue;
             }
             let stripped = strip_freemarker_comments(line, &mut freemarker_state);
+            if stripped.trim().is_empty() && !was_verbatim {
+                continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if smarty_lang {
+            let was_verbatim = smarty_state.literal.is_some() || smarty_state.string.is_some();
+            if line.trim().is_empty() && !was_verbatim {
+                continue;
+            }
+            let stripped = strip_smarty_comments(line, &mut smarty_state);
             if stripped.trim().is_empty() && !was_verbatim {
                 continue;
             }
@@ -14955,6 +15094,21 @@ mod tests {
         assert_eq!(
             minify_code(code, "freemarker"),
             "<h1>${title}</h1>\n<p>${\"<#-- keep\"} ${r'<#-- keep'} <#if x == \"[#--\">yes</#if></p>\n<@card title=\"<#-- keep\" />\n<#noparse>\n<#-- keep -->\n\n</#noparse>\n<!-- html -->\nab\n"
+        );
+    }
+
+    #[test]
+    fn minify_smarty_comments_keep_strings_and_literal() {
+        // Smarty was an unknown language, so `{* *}`
+        // comments were kept. They strip (multi-line
+        // too), while markers in tag strings and
+        // `{literal}` bodies are literal text, CSS
+        // braces are not tags, HTML comments stay, and
+        // removal inserts no space.
+        let code = "{* header *}\n<h1>{$title}</h1> {* tail *}\n{* multi\nline *}\n<p>{assign var=x value=\"{* keep *}\"} {'{* keep *}'}</p>\n<style>a { color: red; }</style>\n{literal}\n{* keep *}\n\n{/literal}\n<!-- html -->\na{* glued *}b\n";
+        assert_eq!(
+            minify_code(code, "smarty"),
+            "<h1>{$title}</h1>\n<p>{assign var=x value=\"{* keep *}\"} {'{* keep *}'}</p>\n<style>a { color: red; }</style>\n{literal}\n{* keep *}\n\n{/literal}\n<!-- html -->\nab\n"
         );
     }
 
