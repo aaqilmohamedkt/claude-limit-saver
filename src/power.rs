@@ -6497,6 +6497,416 @@ fn find_tag_end(chars: &[char], start: usize) -> Option<usize> {
     None
 }
 
+/// One frame of Razor C# string scanning: a string literal
+/// (regular, verbatim `@"..."`, interpolated `$"..."`, raw
+/// `"""..."""` with its quote count, or a `'x'` char literal)
+/// or an interpolation hole `{ ... }` scanned as code.
+enum RazorFrame {
+    Str {
+        verbatim: bool,
+        interp: bool,
+        raw_quotes: usize,
+    },
+    Hole {
+        depth: usize,
+    },
+}
+
+/// Razor template state carried across lines: inside an
+/// `@* ... *@` comment, inside a C# code block (`@{ ... }`,
+/// `@functions { ... }`, directive blocks) or explicit /
+/// implicit expression parentheses/brackets, inside a C#
+/// string or interpolation hole, inside a C# `/* ... */`
+/// comment within code, inside a `<text>...</text>` markup
+/// island within code, or awaiting the `{` of a pure-C#
+/// `@functions` / `@code` block (other directive blocks
+/// contain markup again).
+#[derive(Default)]
+struct RazorState {
+    comment: bool,
+    code_braces: usize,
+    parens: usize,
+    brackets: usize,
+    frames: Vec<RazorFrame>,
+    block_comment: bool,
+    in_text: bool,
+    pending_block: bool,
+}
+
+impl RazorState {
+    fn in_code(&self) -> bool {
+        (self.code_braces > 0 || self.parens > 0 || self.brackets > 0) && !self.in_text
+    }
+}
+
+/// Strip Razor `@* ... *@` comments (including multi-line)
+/// and C# `//` / `/* ... */` comments inside code blocks.
+/// Markers inside C# strings (regular, verbatim,
+/// interpolated, raw) and char literals within `@{ ... }`
+/// blocks, `@( ... )` explicit expressions, directive
+/// conditions and implicit-expression calls/indexers
+/// (`@Html.ActionLink("...")`, `@Model["..."]`) are literal
+/// text and kept verbatim, as is an escaped `@@`. Inside
+/// `<text>...</text>` and after `@:` the content is markup
+/// again, so `@* ... *@` strips there. Removing a comment
+/// does not insert a space: `a@* c *@b` renders as `ab`.
+/// HTML `<!-- -->` comments render, so they stay.
+fn strip_razor_comments(line: &str, state: &mut RazorState) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<char> = Vec::new();
+    let mut i = 0;
+    let mut line_markup = false;
+    while i < chars.len() {
+        if state.comment {
+            if chars[i..].starts_with(&['*', '@']) {
+                state.comment = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if state.block_comment {
+            if chars[i..].starts_with(&['*', '/']) {
+                state.block_comment = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        // Inside a C# string / char literal (top frame).
+        if let Some(RazorFrame::Str {
+            verbatim,
+            interp,
+            raw_quotes,
+        }) = state.frames.last()
+        {
+            let (verbatim, interp, raw_quotes) = (*verbatim, *interp, *raw_quotes);
+            if raw_quotes > 0 {
+                if chars[i] == '"'
+                    && chars[i..].iter().take_while(|c| **c == '"').count() >= raw_quotes
+                {
+                    out.extend(std::iter::repeat_n('"', raw_quotes));
+                    i += raw_quotes;
+                    state.frames.pop();
+                } else {
+                    out.push(chars[i]);
+                    i += 1;
+                }
+                continue;
+            }
+            if interp && chars[i] == '{' {
+                if chars[i + 1..].starts_with(&['{']) {
+                    out.extend(['{', '{']);
+                    i += 2;
+                } else {
+                    out.push('{');
+                    i += 1;
+                    state.frames.push(RazorFrame::Hole { depth: 1 });
+                }
+                continue;
+            }
+            if interp && chars[i] == '}' && chars[i + 1..].starts_with(&['}']) {
+                out.extend(['}', '}']);
+                i += 2;
+                continue;
+            }
+            out.push(chars[i]);
+            if verbatim {
+                if chars[i] == '"' && chars[i + 1..].starts_with(&['"']) {
+                    out.push('"');
+                    i += 2;
+                } else {
+                    if chars[i] == '"' {
+                        state.frames.pop();
+                    }
+                    i += 1;
+                }
+            } else if chars[i] == '\\' && i + 1 < chars.len() {
+                out.push(chars[i + 1]);
+                i += 2;
+            } else {
+                if chars[i] == '"' || chars[i] == '\'' {
+                    state.frames.pop();
+                }
+                i += 1;
+            }
+            continue;
+        }
+        let in_hole = matches!(state.frames.last(), Some(RazorFrame::Hole { .. }));
+        if (state.in_code() || in_hole) && !line_markup {
+            // C# code context.
+            if chars[i..].starts_with(&['/', '/']) {
+                break;
+            }
+            if chars[i..].starts_with(&['/', '*']) {
+                state.block_comment = true;
+                i += 2;
+                continue;
+            }
+            // `@:` line markup inside a code block: the
+            // rest of the line is markup again.
+            if state.code_braces > 0 && !in_hole && chars[i..].starts_with(&['@', ':']) {
+                out.extend(['@', ':']);
+                i += 2;
+                line_markup = true;
+                continue;
+            }
+            // `<text>` markup island inside a code block.
+            if state.code_braces > 0
+                && !in_hole
+                && chars[i..]
+                    .iter()
+                    .collect::<String>()
+                    .to_ascii_lowercase()
+                    .starts_with("<text>")
+            {
+                out.extend(&chars[i..i + 6]);
+                i += 6;
+                state.in_text = true;
+                continue;
+            }
+            // String / char literal starts, with prefixes.
+            let rest: String = chars[i..].iter().take(4).collect();
+            let (prefix, verbatim, interp) = if rest.starts_with("$@\"") || rest.starts_with("@$\"")
+            {
+                (2, true, true)
+            } else if rest.starts_with("@\"") {
+                (1, true, false)
+            } else if rest.starts_with("$\"") {
+                (1, false, true)
+            } else if rest.starts_with('"') || rest.starts_with('\'') {
+                (0, false, false)
+            } else {
+                (usize::MAX, false, false)
+            };
+            if prefix != usize::MAX {
+                let quote_at = i + prefix;
+                let quotes = chars[quote_at..].iter().take_while(|c| **c == '"').count();
+                if chars[quote_at] == '"' && quotes >= 3 {
+                    out.extend(&chars[i..quote_at + quotes]);
+                    i = quote_at + quotes;
+                    state.frames.push(RazorFrame::Str {
+                        verbatim: true,
+                        interp: false,
+                        raw_quotes: quotes,
+                    });
+                } else {
+                    out.extend(&chars[i..=quote_at]);
+                    i = quote_at + 1;
+                    state.frames.push(RazorFrame::Str {
+                        verbatim,
+                        interp,
+                        raw_quotes: 0,
+                    });
+                }
+                continue;
+            }
+            match chars[i] {
+                '{' => {
+                    if let Some(RazorFrame::Hole { depth }) = state.frames.last_mut() {
+                        *depth += 1;
+                    } else if state.parens == 0 && state.brackets == 0 {
+                        state.code_braces += 1;
+                    }
+                }
+                '}' => {
+                    if let Some(RazorFrame::Hole { depth }) = state.frames.last_mut() {
+                        *depth -= 1;
+                        if *depth == 0 {
+                            state.frames.pop();
+                        }
+                    } else if state.parens == 0 && state.brackets == 0 {
+                        state.code_braces = state.code_braces.saturating_sub(1);
+                    }
+                }
+                '(' => state.parens += 1,
+                ')' => {
+                    state.parens = state.parens.saturating_sub(1);
+                }
+                '[' => state.brackets += 1,
+                ']' => state.brackets = state.brackets.saturating_sub(1),
+                _ => {}
+            }
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        // Markup context (including `<text>` islands and
+        // `@:` line markup inside code blocks).
+        if state.in_text
+            && chars[i..]
+                .iter()
+                .collect::<String>()
+                .to_ascii_lowercase()
+                .starts_with("</text>")
+        {
+            out.extend(&chars[i..i + 7]);
+            i += 7;
+            state.in_text = false;
+            continue;
+        }
+        if chars[i] == '@' {
+            if chars[i + 1..].starts_with(&['@']) {
+                out.extend(['@', '@']);
+                i += 2;
+                continue;
+            }
+            if chars[i + 1..].starts_with(&['*']) {
+                state.comment = true;
+                i += 2;
+                continue;
+            }
+            if chars[i + 1..].starts_with(&['{']) {
+                out.extend(['@', '{']);
+                i += 2;
+                state.code_braces += 1;
+                state.pending_block = false;
+                continue;
+            }
+            if chars[i + 1..].starts_with(&['(']) {
+                out.extend(['@', '(']);
+                i += 2;
+                state.parens += 1;
+                continue;
+            }
+            if chars[i + 1..].starts_with(&[':']) && state.code_braces > 0 {
+                out.extend(['@', ':']);
+                i += 2;
+                line_markup = true;
+                continue;
+            }
+            // `@ident` directive / implicit expression, with
+            // dotted chains and an optional call or indexer.
+            let start = i + 1;
+            if start < chars.len() && (chars[start].is_ascii_alphabetic() || chars[start] == '_') {
+                let mut j = start;
+                while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
+                    j += 1;
+                }
+                let word: String = chars[start..j].iter().collect();
+                out.extend(&chars[i..j]);
+                i = j;
+                if matches!(word.as_str(), "await" | "yield") {
+                    // `@await Html.PartialAsync("...")`: the
+                    // following expression is code too; let
+                    // the next `@`-less ident chain be handled
+                    // by falling through with pending state.
+                    state.pending_block = false;
+                    // Consume spaces and the chained name.
+                    let mut k = i;
+                    while k < chars.len() && chars[k] == ' ' {
+                        k += 1;
+                    }
+                    if k < chars.len() && (chars[k].is_ascii_alphabetic() || chars[k] == '_') {
+                        out.extend(&chars[i..k]);
+                        i = k;
+                        let mut m = i;
+                        while m < chars.len()
+                            && (chars[m].is_ascii_alphanumeric()
+                                || chars[m] == '_'
+                                || chars[m] == '.')
+                        {
+                            m += 1;
+                        }
+                        out.extend(&chars[i..m]);
+                        i = m;
+                        if i < chars.len() && chars[i] == '(' {
+                            out.push('(');
+                            i += 1;
+                            state.parens += 1;
+                        } else if i < chars.len() && chars[i] == '[' {
+                            out.push('[');
+                            i += 1;
+                            state.brackets += 1;
+                        }
+                    }
+                    continue;
+                }
+                // Dotted chain: `.Name` segments stay markup
+                // until a call/indexer opens code context.
+                loop {
+                    if i + 1 < chars.len()
+                        && chars[i] == '.'
+                        && (chars[i + 1].is_ascii_alphabetic() || chars[i + 1] == '_')
+                    {
+                        let mut m = i + 1;
+                        while m < chars.len()
+                            && (chars[m].is_ascii_alphanumeric() || chars[m] == '_')
+                        {
+                            m += 1;
+                        }
+                        out.extend(&chars[i..m]);
+                        i = m;
+                    } else {
+                        break;
+                    }
+                }
+                let block_directive = matches!(
+                    word.as_str(),
+                    "if" | "foreach"
+                        | "for"
+                        | "while"
+                        | "switch"
+                        | "lock"
+                        | "using"
+                        | "catch"
+                        | "section"
+                        | "functions"
+                        | "code"
+                        | "try"
+                        | "else"
+                        | "finally"
+                        | "do"
+                );
+                // Block directives may have a space before
+                // the condition: `@if (x) { ... }`. Their
+                // block content is markup again, except
+                // `@functions` / `@code`, which are pure C#.
+                let pure_code = matches!(word.as_str(), "functions" | "code");
+                let mut k = i;
+                if block_directive {
+                    while k < chars.len() && chars[k] == ' ' {
+                        k += 1;
+                    }
+                }
+                if k < chars.len() && chars[k] == '(' && (block_directive || k == i) {
+                    out.extend(&chars[i..=k]);
+                    i = k + 1;
+                    state.parens += 1;
+                    state.pending_block = pure_code;
+                } else if i < chars.len() && chars[i] == '[' {
+                    out.push('[');
+                    i += 1;
+                    state.brackets += 1;
+                } else if pure_code {
+                    state.pending_block = true;
+                }
+                continue;
+            }
+            out.push('@');
+            i += 1;
+            continue;
+        }
+        if state.pending_block && state.parens == 0 {
+            if chars[i] == '{' {
+                out.push('{');
+                i += 1;
+                state.code_braces += 1;
+                state.pending_block = false;
+                continue;
+            }
+            if !chars[i].is_whitespace() {
+                state.pending_block = false;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out.iter().collect::<String>().trim_end().to_string()
+}
+
 /// Handlebars/Mustache template state carried across
 /// lines: inside a `{{!-- ... --}}` long comment or a
 /// `{{! ... }}` short comment, inside a raw block
@@ -10217,6 +10627,10 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     // and `{% verbatim %}` bodies are literal text.
     let twig_lang = lang_lower == "twig";
     let mut twig_state = TwigState::default();
+    // Razor: `@* ... *@` comments; markers in C# strings
+    // within code blocks / expressions are literal text.
+    let razor_lang = lang_lower == "razor";
+    let mut razor_state = RazorState::default();
     let mut q_block = false;
     // SAS: `* ... ;` / `%* ... ;` statement and `/* ... */`
     // block comments; markers in strings and DATALINES data
@@ -10996,6 +11410,18 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 continue;
             }
             let stripped = strip_twig_comments(line, &mut twig_state);
+            if stripped.trim().is_empty() && !was_verbatim {
+                continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if razor_lang {
+            let was_verbatim = !razor_state.frames.is_empty();
+            if line.trim().is_empty() && !was_verbatim {
+                continue;
+            }
+            let stripped = strip_razor_comments(line, &mut razor_state);
             if stripped.trim().is_empty() && !was_verbatim {
                 continue;
             }
@@ -15935,6 +16361,23 @@ mod tests {
         assert_eq!(
             minify_code(js, "javascript"),
             "const a = `url ${dict[`x // y`]}  end`;\nconst b = `url ${dict[\n    `x // y`]}  end`;\nconst c = `a ${fn(\"b // c\", /}/, {k: `n  o`})} d`;\nconst d = `esc \\${not} \\` tick`;\nconst e = total / count;\n"
+        );
+    }
+    #[test]
+    fn minify_razor_comments_keep_strings_and_literal() {
+        // Razor was an unknown language, so `@* *@`
+        // comments were kept. They strip (multi-line too),
+        // as do C# comments inside code blocks, while
+        // markers in C# strings (regular, verbatim,
+        // interpolated, raw) within `@{ }` blocks, `@( )`
+        // expressions, directive conditions and implicit
+        // calls/indexers, and an escaped `@@`, are literal
+        // text; `<text>` / `@:` markup strips again, HTML
+        // comments stay, and removal inserts no space.
+        let code = "@* header *@\n<h1>@Model.Title</h1> @* tail *@\n@* multi\nline *@\n<p>@@home a@* glued *@b <!-- html --> user@example.com</p>\n@{ var s = \"@* keep *@\"; // drop\n   var v = @\"@* keep \"\"q\"\" *@\"; var w = $\"x {Model[\"@*\"]} y\"; /* drop */ }\n<p>@( \"@* keep\" ) @Html.ActionLink(\"@* keep\") @Model[\"@* keep\"]</p>\n@if (Model.Name == \"@* keep\") { <p>@* strip *@</p> }\n@functions { string S() => \"@* keep\"; }\n@{ <text>@* strip *@ hi</text> @: @* strip *@ tail }\n";
+        assert_eq!(
+            minify_code(code, "razor"),
+            "<h1>@Model.Title</h1>\n<p>@@home ab <!-- html --> user@example.com</p>\n@{ var s = \"@* keep *@\";\n   var v = @\"@* keep \"\"q\"\" *@\"; var w = $\"x {Model[\"@*\"]} y\";  }\n<p>@( \"@* keep\" ) @Html.ActionLink(\"@* keep\") @Model[\"@* keep\"]</p>\n@if (Model.Name == \"@* keep\") { <p></p> }\n@functions { string S() => \"@* keep\"; }\n@{ <text> hi</text> @:  tail }\n"
         );
     }
 }

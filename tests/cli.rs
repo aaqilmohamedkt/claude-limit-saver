@@ -2416,3 +2416,24 @@ fn code_twig_comments_inferred_from_extension() {
         "<h1>{{ title }}</h1>\n<p>{{ \"{# keep\" }}</p>\n{% verbatim %}{# keep #}{% endverbatim %}\n"
     );
 }
+
+#[test]
+fn code_razor_comments_inferred_from_extension() {
+    // .cshtml / .razor infer Razor: `@* *@` comments
+    // dropped, markers in C# strings and `@@` kept.
+    for name in ["clsaver-razor-test.cshtml", "clsaver-razor-test.razor"] {
+        let path = std::env::temp_dir().join(name);
+        std::fs::write(
+            &path,
+            "@* header *@\n<h1>@Model.Title</h1> @* tail *@\n<p>@@home</p>\n@{ var s = \"@* keep *@\"; }\n",
+        )
+        .unwrap();
+        let out = run(&["code", path.to_str().unwrap()], b"");
+        let _ = std::fs::remove_file(&path);
+        assert!(out.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "<h1>@Model.Title</h1>\n<p>@@home</p>\n@{ var s = \"@* keep *@\"; }\n"
+        );
+    }
+}

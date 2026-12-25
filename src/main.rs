@@ -520,6 +520,7 @@ fn lang_of(args: &[String], text: &str) -> String {
             "jsp" | "jspf" | "tag" => Some("jsp"),
             "erb" | "rhtml" => Some("erb"),
             "twig" => Some("twig"),
+            "cshtml" | "razor" => Some("razor"),
             "sas" => Some("sas"),
             "do" | "ado" | "mata" => Some("stata"),
             "jl" => Some("julia"),
