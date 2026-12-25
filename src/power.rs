@@ -6104,6 +6104,96 @@ fn strip_sml_comments(line: &str, block: &mut usize, in_string: &mut bool) -> St
     }
 }
 
+/// Strip a GDScript `#` line comment (including `##` doc
+/// comments; GDScript has no block comments). Markers inside
+/// `"..."` / `'...'` strings (backslash escapes), raw
+/// `r"..."` / `r'...'` strings (no escapes, so a trailing
+/// backslash does not hide the closing quote), `&"..."`
+/// StringNames and `^"..."` NodePaths are content, as are
+/// triple-quoted strings (either quote) whose bodies span
+/// lines verbatim (carried in `triple` as (quote, raw)).
+/// `$Node` / `%Unique` paths and `@export` annotations are
+/// code and stay. An unterminated string keeps the rest of
+/// the line.
+fn strip_gdscript_comments(line: &str, triple: &mut Option<(char, bool)>) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<char> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if let Some((quote, raw)) = *triple {
+            if !raw && chars[i] == '\\' && i + 1 < chars.len() {
+                out.push(chars[i]);
+                out.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            if chars[i..].starts_with(&[quote, quote, quote]) {
+                out.extend([quote, quote, quote]);
+                i += 3;
+                *triple = None;
+            } else {
+                out.push(chars[i]);
+                i += 1;
+            }
+            continue;
+        }
+        match chars[i] {
+            '#' => break,
+            'r' if i + 1 < chars.len()
+                && matches!(chars[i + 1], '"' | '\'')
+                && (i == 0 || !(chars[i - 1].is_ascii_alphanumeric() || chars[i - 1] == '_')) =>
+            {
+                // Raw string prefix; the quote is handled
+                // next with escapes disabled.
+                out.push('r');
+                i += 1;
+                let quote = chars[i];
+                if chars[i..].starts_with(&[quote, quote, quote]) {
+                    out.extend([quote, quote, quote]);
+                    i += 3;
+                    *triple = Some((quote, true));
+                } else {
+                    out.push(quote);
+                    i += 1;
+                    while i < chars.len() {
+                        out.push(chars[i]);
+                        i += 1;
+                        if chars[i - 1] == quote {
+                            break;
+                        }
+                    }
+                }
+            }
+            '"' | '\'' => {
+                let quote = chars[i];
+                if chars[i..].starts_with(&[quote, quote, quote]) {
+                    out.extend([quote, quote, quote]);
+                    i += 3;
+                    *triple = Some((quote, false));
+                } else {
+                    out.push(quote);
+                    i += 1;
+                    while i < chars.len() {
+                        out.push(chars[i]);
+                        i += 1;
+                        if chars[i - 1] == '\\' && i < chars.len() {
+                            out.push(chars[i]);
+                            i += 1;
+                        } else if chars[i - 1] == quote {
+                            break;
+                        }
+                    }
+                }
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out.iter().collect::<String>().trim_end().to_string()
+}
+
 /// Strip a Roc `#` line comment (`##` doc comments too).
 /// Markers inside `"..."` strings (backslash escapes,
 /// `$(...)` interpolation kept verbatim) and
@@ -8794,6 +8884,11 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     // path/URI literals and identifier primes are content.
     let nix_lang = lang_lower == "nix";
     let mut nix_stack: Vec<NixFrame> = Vec::new();
+    // GDScript: `#`/`##` line comments only (no block
+    // comments); markers in strings (incl. raw, triple,
+    // StringName/NodePath) are content.
+    let gdscript_lang = matches!(lang_lower.as_str(), "gdscript" | "gd");
+    let mut gdscript_triple: Option<(char, bool)> = None;
     let mut q_block = false;
     // SAS: `* ... ;` / `%* ... ;` statement and `/* ... */`
     // block comments; markers in strings and DATALINES data
@@ -9447,6 +9542,18 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             }
             let stripped = strip_nix_comments(line, &mut nix_stack);
             if stripped.trim().is_empty() && !was_verbatim {
+                continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if gdscript_lang {
+            if line.trim().is_empty() && gdscript_triple.is_none() {
+                continue;
+            }
+            let was_triple = gdscript_triple.is_some();
+            let stripped = strip_gdscript_comments(line, &mut gdscript_triple);
+            if stripped.trim().is_empty() && !was_triple {
                 continue;
             }
             out_lines.push(stripped);
@@ -13916,6 +14023,23 @@ mod tests {
         assert_eq!(
             minify_code(code, "nix"),
             "{ pkgs ? import <nixpkgs> {} }:\nlet\n  s = \"# keep /* keep */ ${pkgs.hello} # keep\";\n  t = ''\n    # keep /* keep */\n    ${pkgs.hello} ''$keep '''keep\n\n    line # keep\n  '';\n  p = ./foo/bar.nix;\n  u = https://example.com/a#frag;\n  x = 1;\ny = a b;\n  z = x' + x'';\nin s\n"
+        );
+    }
+
+    #[test]
+    fn minify_gdscript_hash_comments_keep_strings() {
+        // GDScript was an unknown language, so `#`/`##`
+        // comments were kept. They strip, while markers
+        // in strings (escapes, raw, triple-quoted
+        // multi-line bodies, StringName/NodePath),
+        // `$Node`/`%Unique` paths and `@export`
+        // annotations are content/code. In a raw string
+        // the backslash is literal, so the quote after
+        // it closes the string and `# tail` is a comment.
+        let code = "## Player script\n# header\nextends Node # base\n@export var hp := 10 # health\nvar s = \"# keep \\\"q\\\" # keep\" # tail\nvar r = r\"raw # keep \\\" # tail\nvar n = &\"name # keep\"\nvar p = ^\"Path/#keep\"\nvar node = $Sprite # tail\nvar hud = %HUD # tail\nvar t = \"\"\"triple # keep\n\nline # keep\"\"\" # tail\nvar u = 'single # keep' # tail\nvar v = 1#glued\n";
+        assert_eq!(
+            minify_code(code, "gdscript"),
+            "extends Node\n@export var hp := 10\nvar s = \"# keep \\\"q\\\" # keep\"\nvar r = r\"raw # keep \\\"\nvar n = &\"name # keep\"\nvar p = ^\"Path/#keep\"\nvar node = $Sprite\nvar hud = %HUD\nvar t = \"\"\"triple # keep\n\nline # keep\"\"\"\nvar u = 'single # keep'\nvar v = 1\n"
         );
     }
 

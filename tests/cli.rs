@@ -2225,3 +2225,22 @@ fn code_nix_comments_inferred_from_extension() {
         "{ pkgs }:\nlet s = \"# keep\"; p = ./foo.nix;  x = 1; in x\n"
     );
 }
+
+#[test]
+fn code_gdscript_comments_inferred_from_extension() {
+    // .gd infers GDScript: `#`/`##` comments dropped,
+    // markers in strings kept.
+    let path = std::env::temp_dir().join("clsaver-gdscript-test.gd");
+    std::fs::write(
+        &path,
+        "## doc\nextends Node # base\nvar s = \"# keep\" # tail\n@export var hp := 10 # health\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "extends Node\nvar s = \"# keep\"\n@export var hp := 10\n"
+    );
+}
