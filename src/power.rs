@@ -6736,6 +6736,153 @@ fn strip_ejs_comments(line: &str, state: &mut EjsState) -> String {
     out.iter().collect::<String>().trim_end().to_string()
 }
 
+/// JSP template state carried across lines: inside a
+/// `<%-- ... --%>` comment, inside a `<% ... %>` scriptlet
+/// (or a string / text block / Java comment within one), or
+/// inside a `${ ... }` EL expression (or its string).
+#[derive(Default)]
+struct JspState {
+    comment: bool,
+    in_tag: bool,
+    string: Option<char>,
+    text_block: bool,
+    block_comment: bool,
+    el_depth: usize,
+    el_string: Option<char>,
+}
+
+/// Strip JSP `<%-- ... --%>` comments (including
+/// multi-line). Markers inside strings, text blocks and
+/// Java comments within `<% ... %>` scriptlets /
+/// `<%= ... %>` expressions / `<%@ ... %>` directives,
+/// inside `${ ... }` EL strings, and after a literal
+/// `<\%` or `\${` are literal text and kept verbatim.
+/// Removing a comment does not insert a space:
+/// `a<%-- c --%>b` renders as `ab`. HTML `<!-- -->`
+/// comments render, so they stay.
+fn strip_jsp_comments(line: &str, state: &mut JspState) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<char> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if state.comment {
+            if chars[i..].starts_with(&['-', '-', '%', '>']) {
+                state.comment = false;
+                i += 4;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if state.block_comment {
+            if chars[i..].starts_with(&['*', '/']) {
+                out.extend(['*', '/']);
+                i += 2;
+                state.block_comment = false;
+            } else {
+                out.push(chars[i]);
+                i += 1;
+            }
+            continue;
+        }
+        if state.text_block {
+            if chars[i..].starts_with(&['"', '"', '"']) {
+                out.extend(['"', '"', '"']);
+                i += 3;
+                state.text_block = false;
+            } else if chars[i] == '\\' && i + 1 < chars.len() {
+                out.push(chars[i]);
+                out.push(chars[i + 1]);
+                i += 2;
+            } else {
+                out.push(chars[i]);
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(quote) = state.string.or(state.el_string) {
+            out.push(chars[i]);
+            if chars[i] == '\\' && i + 1 < chars.len() {
+                out.push(chars[i + 1]);
+                i += 2;
+            } else {
+                if chars[i] == quote {
+                    state.string = None;
+                    state.el_string = None;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if state.el_depth > 0 {
+            match chars[i] {
+                '"' | '\'' => state.el_string = Some(chars[i]),
+                '{' => state.el_depth += 1,
+                '}' => state.el_depth -= 1,
+                _ => {}
+            }
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        if state.in_tag {
+            if chars[i..].starts_with(&['%', '>']) {
+                out.extend(['%', '>']);
+                i += 2;
+                state.in_tag = false;
+            } else if chars[i..].starts_with(&['"', '"', '"']) {
+                out.extend(['"', '"', '"']);
+                i += 3;
+                state.text_block = true;
+            } else if chars[i..].starts_with(&['/', '/']) {
+                // Java line comment: copy the rest of the
+                // line verbatim so quotes in it cannot
+                // open a string.
+                out.extend(&chars[i..]);
+                break;
+            } else if chars[i..].starts_with(&['/', '*']) {
+                out.extend(['/', '*']);
+                i += 2;
+                state.block_comment = true;
+            } else if matches!(chars[i], '"' | '\'') {
+                state.string = Some(chars[i]);
+                out.push(chars[i]);
+                i += 1;
+            } else {
+                out.push(chars[i]);
+                i += 1;
+            }
+            continue;
+        }
+        if chars[i..].starts_with(&['<', '%', '-', '-']) {
+            state.comment = true;
+            i += 4;
+            continue;
+        }
+        // `<\%` and `\${` are literal text, not tag opens.
+        if chars[i..].starts_with(&['<', '\\', '%']) || chars[i..].starts_with(&['\\', '$', '{']) {
+            out.extend(&chars[i..i + 3]);
+            i += 3;
+            continue;
+        }
+        if chars[i..].starts_with(&['<', '%']) {
+            state.in_tag = true;
+            out.extend(['<', '%']);
+            i += 2;
+            continue;
+        }
+        if chars[i..].starts_with(&['$', '{']) {
+            state.el_depth = 1;
+            out.extend(['$', '{']);
+            i += 2;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out.iter().collect::<String>().trim_end().to_string()
+}
+
 /// FreeMarker template state carried across lines: inside
 /// a `<#-- ... -->` / `[#-- ... --]` comment, inside a
 /// `<#noparse>` body, or a stack of directive /
@@ -9793,6 +9940,10 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     // and {literal} bodies are literal text.
     let smarty_lang = lang_lower == "smarty";
     let mut smarty_state = SmartyState::default();
+    // JSP: `<%-- --%>` comments; markers in scriptlet /
+    // EL strings and after a literal `<\%` are literal.
+    let jsp_lang = lang_lower == "jsp";
+    let mut jsp_state = JspState::default();
     let mut q_block = false;
     // SAS: `* ... ;` / `%* ... ;` statement and `/* ... */`
     // block comments; markers in strings and DATALINES data
@@ -10533,6 +10684,21 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 continue;
             }
             let stripped = strip_smarty_comments(line, &mut smarty_state);
+            if stripped.trim().is_empty() && !was_verbatim {
+                continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if jsp_lang {
+            let was_verbatim = jsp_state.string.is_some()
+                || jsp_state.text_block
+                || jsp_state.block_comment
+                || jsp_state.el_string.is_some();
+            if line.trim().is_empty() && !was_verbatim {
+                continue;
+            }
+            let stripped = strip_jsp_comments(line, &mut jsp_state);
             if stripped.trim().is_empty() && !was_verbatim {
                 continue;
             }
@@ -15109,6 +15275,21 @@ mod tests {
         assert_eq!(
             minify_code(code, "smarty"),
             "<h1>{$title}</h1>\n<p>{assign var=x value=\"{* keep *}\"} {'{* keep *}'}</p>\n<style>a { color: red; }</style>\n{literal}\n{* keep *}\n\n{/literal}\n<!-- html -->\nab\n"
+        );
+    }
+
+    #[test]
+    fn minify_jsp_comments_keep_strings_and_literal() {
+        // JSP was an unknown language, so `<%-- --%>`
+        // comments were kept. They strip (multi-line
+        // too), while markers in scriptlet/EL strings,
+        // Java comments and after a literal `<\%` are
+        // literal text, HTML comments stay, and removal
+        // inserts no space.
+        let code = "<%-- header --%>\n<h1><%= title %></h1> <%-- tail --%>\n<%-- multi\nline --%>\n<p><%= \"<%-- keep\" %> <% String s = \"<%--\"; char c = '%'; %></p>\n<% /* don't */ int x = 1; // tail\n%>\n${\"<%-- keep\"} \\${literal}\n<\\%-- literal --%>\n<!-- html -->\na<%-- glued --%>b\n";
+        assert_eq!(
+            minify_code(code, "jsp"),
+            "<h1><%= title %></h1>\n<p><%= \"<%-- keep\" %> <% String s = \"<%--\"; char c = '%'; %></p>\n<% /* don't */ int x = 1; // tail\n%>\n${\"<%-- keep\"} \\${literal}\n<\\%-- literal --%>\n<!-- html -->\nab\n"
         );
     }
 

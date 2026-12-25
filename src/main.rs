@@ -517,6 +517,7 @@ fn lang_of(args: &[String], text: &str) -> String {
             "ejs" => Some("ejs"),
             "ftl" | "ftlh" | "ftlx" => Some("freemarker"),
             "tpl" => Some("smarty"),
+            "jsp" | "jspf" | "tag" => Some("jsp"),
             "sas" => Some("sas"),
             "do" | "ado" | "mata" => Some("stata"),
             "jl" => Some("julia"),
