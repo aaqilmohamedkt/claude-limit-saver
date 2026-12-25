@@ -2015,3 +2015,22 @@ fn code_idris_comments_inferred_from_extension() {
         "%default total\nx = \"-- keep\"\ny = 1\n"
     );
 }
+
+#[test]
+fn code_roc_comments_inferred_from_extension() {
+    // .roc infers Roc: `#`/`##` comments dropped,
+    // string markers kept.
+    let path = std::env::temp_dir().join("clsaver-roc-test.roc");
+    std::fs::write(
+        &path,
+        "## Doc\n# header\nx = \"# keep\" # tail\ny = 1 # one\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "x = \"# keep\"\ny = 1\n"
+    );
+}

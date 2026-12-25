@@ -5535,6 +5535,57 @@ fn strip_idris_comments(line: &str, block: &mut usize, string_state: &mut u8) ->
     }
 }
 
+/// Strip a Roc `#` line comment (`##` doc comments too).
+/// Markers inside `"..."` strings (backslash escapes,
+/// `$(...)` interpolation kept verbatim) and
+/// `"""..."""` multi-line strings (verbatim, carried in
+/// `triple`) are content.
+fn strip_roc_comments(line: &str, triple: &mut bool) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<char> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if *triple {
+            if chars[i..].starts_with(&['"', '"', '"']) {
+                out.extend(['"', '"', '"']);
+                i += 3;
+                *triple = false;
+            } else {
+                out.push(chars[i]);
+                i += 1;
+            }
+            continue;
+        }
+        match chars[i] {
+            '#' => break,
+            '"' if chars[i..].starts_with(&['"', '"', '"']) => {
+                out.extend(['"', '"', '"']);
+                i += 3;
+                *triple = true;
+            }
+            '"' => {
+                out.push(chars[i]);
+                i += 1;
+                while i < chars.len() {
+                    out.push(chars[i]);
+                    i += 1;
+                    if chars[i - 1] == '\\' && i < chars.len() {
+                        out.push(chars[i]);
+                        i += 1;
+                    } else if chars[i - 1] == '"' {
+                        break;
+                    }
+                }
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out.iter().collect::<String>().trim_end().to_string()
+}
+
 /// Strip a Rebol/Red `;` line comment. Markers inside
 /// `"..."` strings and `#"c"` character literals (`^`
 /// escapes the next character, so `^"` does not end a
@@ -7249,6 +7300,10 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     let idris_lang = lang_lower == "idris";
     let mut idris_block = 0usize;
     let mut idris_string = 0u8;
+    // Roc: `#`/`##` line comments; markers in strings
+    // (incl. triple-quoted, interpolation) are content.
+    let roc_lang = lang_lower == "roc";
+    let mut roc_triple = false;
     let mut q_block = false;
     // SAS: `* ... ;` / `%* ... ;` statement and `/* ... */`
     // block comments; markers in strings and DATALINES data
@@ -7762,6 +7817,18 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             }
             let was_triple = idris_string == 2;
             let stripped = strip_idris_comments(line, &mut idris_block, &mut idris_string);
+            if stripped.trim().is_empty() && !was_triple {
+                continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if roc_lang {
+            if line.trim().is_empty() && !roc_triple {
+                continue;
+            }
+            let was_triple = roc_triple;
+            let stripped = strip_roc_comments(line, &mut roc_triple);
             if stripped.trim().is_empty() && !was_triple {
                 continue;
             }
@@ -12068,6 +12135,19 @@ mod tests {
         assert_eq!(
             minify_code(code, "idris"),
             "%default total\ninc : Nat -> Nat\ninc x' = x' + 1\ns = \"-- keep {- keep -} \\\"q\\\"\"\nc : Char\nc = '-'\ny = a b\nw = a --> b\nt = \"\"\"triple -- keep\n\nline {- keep -}\"\"\"\n"
+        );
+    }
+
+    #[test]
+    fn minify_roc_hash_comments_keep_strings() {
+        // Roc was an unknown language, so `#`/`##`
+        // comments were kept. They strip, while markers
+        // in strings (escapes, interpolation) and
+        // triple-quoted multi-line strings are content.
+        let code = "## Adds one # doc\n# header\ninc = \\x -> x + 1 #comment\ns = \"# keep \\\"q\\\" $(Num.toStr x) # keep\" # tail\nt = \"\"\"triple # keep\n\nline # keep\"\"\" # tail\ny = 1#glued\n";
+        assert_eq!(
+            minify_code(code, "roc"),
+            "inc = \\x -> x + 1\ns = \"# keep \\\"q\\\" $(Num.toStr x) # keep\"\nt = \"\"\"triple # keep\n\nline # keep\"\"\"\ny = 1\n"
         );
     }
 
