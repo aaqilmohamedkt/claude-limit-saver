@@ -7510,6 +7510,301 @@ fn strip_tex_line(line: &str) -> String {
 /// in Zig each multiline-string line starts (after indent)
 /// with `\\` and the rest is literal text, so a `//` there
 /// is content, not a comment. Zig has no block comments.
+/// Batch (cmd.exe) comment state across lines: a line
+/// ending in an odd number of carets joins the next line,
+/// so a trailing `REM ... ^` comment swallows it, while a
+/// trailing code caret makes it a verbatim continuation.
+#[derive(Default)]
+struct BatchState {
+    swallow: bool,
+    continued: bool,
+}
+
+struct BatchComment {
+    prefix: String,
+    suffix: String,
+    needs_rem: bool,
+}
+
+/// If a batch segment (between `&`/`|` separators) is a
+/// comment, return what must survive it. `REM` counts only
+/// at command position (segment start, after `(`/`)`,
+/// `else` or `do`, optional `@`), so `echo REM keep` and
+/// `REMARK` stay; `::` is a label-comment, while a real
+/// `:label` (a `goto` target) stays. A `)` after the
+/// comment text closes a block and survives as the suffix;
+/// an unquoted redirection keeps the whole segment, since
+/// cmd still processes redirections on `REM` lines.
+fn batch_segment_comment(seg: &str) -> Option<BatchComment> {
+    let chars: Vec<char> = seg.chars().collect();
+    let mut i = 0;
+    let mut needs_rem = false;
+    let skip_ws = |chars: &Vec<char>, mut i: usize| {
+        while i < chars.len() && matches!(chars[i], ' ' | '\t') {
+            i += 1;
+        }
+        i
+    };
+    i = skip_ws(&chars, i);
+    // `for %%i in (*) do REM ...`: the comment command
+    // follows the loop's `do`, not the segment start.
+    // (`echo do REM keep` must not match, so only a
+    // segment starting with `for` is scanned, and only a
+    // `do` directly followed by the comment counts.)
+    {
+        let head: String = chars[i..]
+            .iter()
+            .take(4)
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if head.starts_with("for") && matches!(chars.get(i + 3), Some(' ' | '\t' | '/')) {
+            let mut j = i + 3;
+            while j < chars.len() {
+                let word: String = chars[j..]
+                    .iter()
+                    .take_while(|c| c.is_ascii_alphabetic())
+                    .collect::<String>()
+                    .to_ascii_lowercase();
+                if word == "do" {
+                    let after = skip_ws(&chars, j + 2);
+                    let after_paren = if chars.get(after) == Some(&'(') {
+                        skip_ws(&chars, after + 1)
+                    } else {
+                        after
+                    };
+                    let rest: String = chars[after_paren..]
+                        .iter()
+                        .collect::<String>()
+                        .to_ascii_lowercase();
+                    if rest.starts_with("::")
+                        || (rest.starts_with("rem")
+                            && rest[3..]
+                                .chars()
+                                .next()
+                                .is_none_or(|c| matches!(c, ' ' | '\t' | ';' | ',' | '=' | ')')))
+                    {
+                        i = j;
+                        break;
+                    }
+                }
+                j += if word.is_empty() { 1 } else { word.len() };
+            }
+        }
+    }
+    loop {
+        if i < chars.len() && chars[i] == '(' {
+            needs_rem = true;
+            i = skip_ws(&chars, i + 1);
+            continue;
+        }
+        if i < chars.len() && chars[i] == ')' {
+            i = skip_ws(&chars, i + 1);
+            continue;
+        }
+        let word: String = chars[i..]
+            .iter()
+            .take_while(|c| c.is_ascii_alphabetic())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        if (word == "else" || word == "do")
+            && chars
+                .get(i + word.len())
+                .is_none_or(|c| matches!(c, ' ' | '\t' | '('))
+        {
+            needs_rem = true;
+            i = skip_ws(&chars, i + word.len());
+            continue;
+        }
+        break;
+    }
+    let prefix: String = chars[..i].iter().collect();
+    if i < chars.len() && chars[i] == '@' {
+        i += 1;
+    }
+    let rest: String = chars[i..].iter().collect();
+    let lower = rest.to_ascii_lowercase();
+    let comment_len = if lower.starts_with("::") {
+        2
+    } else if lower.starts_with("rem")
+        && rest[3..]
+            .chars()
+            .next()
+            .is_none_or(|c| matches!(c, ' ' | '\t' | ';' | ',' | '=' | ')'))
+    {
+        3
+    } else {
+        return None;
+    };
+    // Scan the comment text for a block-closing `)` suffix
+    // or a redirection cmd would still process.
+    let text: Vec<char> = rest[comment_len..].chars().collect();
+    let mut in_quote = false;
+    let mut j = 0;
+    while j < text.len() {
+        match text[j] {
+            '^' if !in_quote => j += 1,
+            '"' => in_quote = !in_quote,
+            '>' | '<' if !in_quote => return None,
+            ')' if !in_quote => {
+                return Some(BatchComment {
+                    prefix,
+                    suffix: text[j..].iter().collect(),
+                    needs_rem,
+                });
+            }
+            _ => {}
+        }
+        j += 1;
+    }
+    Some(BatchComment {
+        prefix,
+        suffix: String::new(),
+        needs_rem,
+    })
+}
+
+fn strip_batch_comments(line: &str, state: &mut BatchState) -> String {
+    let ends_caret = line
+        .trim_end()
+        .chars()
+        .rev()
+        .take_while(|c| *c == '^')
+        .count()
+        % 2
+        == 1;
+    if state.swallow {
+        state.swallow = ends_caret;
+        return String::new();
+    }
+    if state.continued {
+        state.continued = ends_caret;
+        return line.to_string();
+    }
+    // Split into segments on unquoted, unescaped `&`/`|`
+    // separators (`^&` is echo text, `2>&1` is redirection,
+    // and a separator inside quotes is text).
+    let chars: Vec<char> = line.chars().collect();
+    let mut segments: Vec<(String, String)> = Vec::new();
+    let mut cur: Vec<char> = Vec::new();
+    let mut in_quote = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '^' && !in_quote && i + 1 < chars.len() {
+            cur.push(c);
+            cur.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
+        if c == '"' {
+            in_quote = !in_quote;
+            cur.push(c);
+            i += 1;
+            continue;
+        }
+        if !in_quote && matches!(c, '&' | '|') && !matches!(cur.last(), Some('>' | '<')) {
+            let sep_len = if chars.get(i + 1) == Some(&c) { 2 } else { 1 };
+            segments.push((cur.iter().collect(), chars[i..i + sep_len].iter().collect()));
+            cur = Vec::new();
+            i += sep_len;
+            continue;
+        }
+        cur.push(c);
+        i += 1;
+    }
+    segments.push((cur.iter().collect(), String::new()));
+
+    let comments: Vec<Option<BatchComment>> = segments
+        .iter()
+        .map(|(seg, _)| batch_segment_comment(seg))
+        .collect();
+    let last_is_comment = comments.last().is_some_and(|c| c.is_some());
+    if comments.iter().all(|c| c.is_none()) {
+        state.continued = ends_caret;
+        return line.to_string();
+    }
+    // A comment ending in a caret joins (and so swallows)
+    // the next line, unless a block suffix/prefix means the
+    // joined line still carries structure.
+    if ends_caret && last_is_comment {
+        let last = comments.last().unwrap().as_ref().unwrap();
+        if last.suffix.is_empty() && !last.prefix.contains('(') {
+            state.swallow = true;
+        } else if last.prefix.contains('(') && last.suffix.is_empty() {
+            state.continued = true;
+            return line.to_string();
+        } else {
+            state.continued = true;
+        }
+    } else {
+        state.continued = ends_caret;
+    }
+
+    let replacement = |c: &BatchComment| -> String {
+        if c.needs_rem {
+            // `( REM )` / `else REM` / `do REM`: dropping the
+            // comment outright would leave a dangling block
+            // or keyword, so keep a bare `REM`.
+            let mut out = format!("{} REM", c.prefix.trim_end());
+            if !c.suffix.is_empty() {
+                out.push(' ');
+                out.push_str(c.suffix.trim_start());
+            }
+            out.trim_start().to_string()
+        } else {
+            format!("{}{}", c.prefix.trim(), c.suffix.trim())
+        }
+    };
+    // Drop leading/trailing comment segments together with
+    // one adjacent separator (dropping only the segment
+    // would leave `& &`, a syntax error). A middle comment
+    // is kept verbatim unless a bare `REM` replaces it,
+    // since removing it could change `&&`/`||`/pipe logic.
+    let mut segs: Vec<(String, String, Option<BatchComment>)> = segments
+        .into_iter()
+        .zip(comments)
+        .map(|((seg, sep), comment)| (seg, sep, comment))
+        .collect();
+    loop {
+        if segs.len() > 1
+            && segs[0]
+                .2
+                .as_ref()
+                .is_some_and(|c| replacement(c).is_empty())
+        {
+            segs.remove(0);
+            continue;
+        }
+        if segs.len() > 1
+            && segs
+                .last()
+                .unwrap()
+                .2
+                .as_ref()
+                .is_some_and(|c| replacement(c).is_empty())
+        {
+            segs.pop();
+            if let Some(prev) = segs.last_mut() {
+                prev.1 = String::new();
+            }
+            continue;
+        }
+        break;
+    }
+    let last_idx = segs.len() - 1;
+    let mut out = String::new();
+    for (idx, (seg, sep, comment)) in segs.iter().enumerate() {
+        match comment {
+            Some(c) if idx == 0 || idx == last_idx || c.needs_rem => {
+                out.push_str(&replacement(c));
+            }
+            _ => out.push_str(seg),
+        }
+        out.push_str(sep);
+    }
+    out.trim().to_string()
+}
+
 fn strip_zig_comments(line: &str) -> String {
     let chars: Vec<char> = line.chars().collect();
     let mut out: Vec<char> = Vec::new();
@@ -8169,6 +8464,11 @@ pub fn minify_code(code: &str, lang: &str) -> String {
         word_start: true,
     }];
     let mut tcl_comment_continued = false;
+    // Batch: `REM`/`::` comments at command position only;
+    // caret-joined lines are continuations (or swallowed
+    // when the joining line is a comment).
+    let batch_lang = matches!(lang_lower.as_str(), "batch" | "bat" | "cmd");
+    let mut batch_state = BatchState::default();
     let mut q_block = false;
     // SAS: `* ... ;` / `%* ... ;` statement and `/* ... */`
     // block comments; markers in strings and DATALINES data
@@ -8780,6 +9080,23 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             }
             let stripped = strip_tcl_comments(line, &mut tcl_stack, &mut tcl_comment_continued);
             if stripped.trim().is_empty() && !was_verbatim {
+                continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if batch_lang {
+            let was_continued = batch_state.continued;
+            if line.trim().is_empty() && !was_continued {
+                // A blank line still ends a swallowed comment
+                // continuation only if it does not join on.
+                if batch_state.swallow {
+                    batch_state.swallow = false;
+                }
+                continue;
+            }
+            let stripped = strip_batch_comments(line, &mut batch_state);
+            if stripped.trim().is_empty() && !was_continued {
                 continue;
             }
             out_lines.push(stripped);
@@ -13199,6 +13516,23 @@ mod tests {
         assert_eq!(
             minify_code(code, "tcl"),
             "set a 1 ;\nset b \"# keep\" ;\nset c foo # not a comment\nset d {# keep\n\n# also data}\nset e [expr {1 + 2} ;\n]\nset f ${weird#name} \\; \\#x\nset g \"multi\n# keep\nline\"\n"
+        );
+    }
+
+    #[test]
+    fn minify_batch_rem_and_label_comments() {
+        // Batch was an unknown language, so `REM`/`::`
+        // comments were kept. They strip only at command
+        // position; `echo` text, real `:label` goto targets,
+        // quoted/escaped separators, redirections on `REM`
+        // lines and caret-joined continuations stay, a
+        // trailing comment drops with its separator, a
+        // middle comment stays (removing it could change
+        // `&&`/`||` logic), and `( REM )` keeps a bare REM.
+        let code = "@echo off\nREM header\n:: label comment\n  @rem indented\nset X=1 & REM tail\necho REM keep :: keep\necho \"a & REM keep\" ^& :: keep\n:done\ngoto done\nREMARK stays\nif exist x ( REM in block )\n) else REM else comment\nfor %%i in (*.txt) do REM loop comment\necho a & REM middle & echo b\nREM first & echo c\necho hi 2>&1 & REM redir tail\nREM keep > out.txt\necho joined ^\nREM continuation text\nREM swallowed ^\necho not run\necho after\n";
+        assert_eq!(
+            minify_code(code, "batch"),
+            "@echo off\nset X=1\necho REM keep :: keep\necho \"a & REM keep\" ^& :: keep\n:done\ngoto done\nREMARK stays\nif exist x ( REM in block )\n) else REM\nfor %%i in (*.txt) do REM\necho a & REM middle & echo b\necho c\necho hi 2>&1\nREM keep > out.txt\necho joined ^\nREM continuation text\necho after\n"
         );
     }
 

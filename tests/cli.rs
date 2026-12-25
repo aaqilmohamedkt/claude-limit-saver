@@ -2168,3 +2168,22 @@ fn code_tcl_comments_inferred_from_extension() {
         "set a 1 ;\nset b \"# keep\"\nset c foo # not a comment\n"
     );
 }
+
+#[test]
+fn code_batch_comments_inferred_from_extension() {
+    // .bat infers Batch: `REM`/`::` comments dropped,
+    // `echo` text and real labels kept.
+    let path = std::env::temp_dir().join("clsaver-batch-test.bat");
+    std::fs::write(
+        &path,
+        "@echo off\nREM header\n:: note\necho REM keep\n:done\nset X=1 & REM tail\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "@echo off\necho REM keep\n:done\nset X=1\n"
+    );
+}
