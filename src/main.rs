@@ -519,6 +519,7 @@ fn lang_of(args: &[String], text: &str) -> String {
             "tpl" => Some("smarty"),
             "jsp" | "jspf" | "tag" => Some("jsp"),
             "erb" | "rhtml" => Some("erb"),
+            "twig" => Some("twig"),
             "sas" => Some("sas"),
             "do" | "ado" | "mata" => Some("stata"),
             "jl" => Some("julia"),

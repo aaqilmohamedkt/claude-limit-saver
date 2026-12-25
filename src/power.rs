@@ -6310,6 +6310,180 @@ fn strip_jinja_comments(line: &str, state: &mut JinjaState) -> String {
     out.iter().collect::<String>().trim_end().to_string()
 }
 
+/// Twig template state carried across lines: inside a
+/// `{# ... #}` comment, inside a `{% verbatim %}` block
+/// whose body is literal text, inside a `{{ ... }}` /
+/// `{% ... %}` tag (with the tag text so far, to spot
+/// `verbatim`, and hash-literal brace depth), inside a
+/// string within a tag, or inside a `#{ ... }`
+/// interpolation within a double-quoted string.
+#[derive(Default)]
+struct TwigState {
+    comment: bool,
+    verbatim: bool,
+    tag: Option<char>,
+    tag_text: String,
+    tag_braces: usize,
+    string: Option<char>,
+    interp: usize,
+    interp_string: Option<char>,
+}
+
+/// Strip Twig `{# ... #}` comments (including multi-line
+/// and whitespace-control `{#- ... -#}` / `{#~ ... ~#}`).
+/// Markers inside strings within `{{ ... }}` / `{% ... %}`
+/// tags (including `#{ ... }` interpolation) and inside
+/// `{% verbatim %}...{% endverbatim %}` bodies are literal
+/// text and kept verbatim. Removing a comment does not
+/// insert a space: `a{# c #}b` renders as `ab`. HTML
+/// `<!-- -->` comments render, so they stay.
+fn strip_twig_comments(line: &str, state: &mut TwigState) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<char> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if state.comment {
+            if chars[i..].starts_with(&['#', '}']) {
+                state.comment = false;
+                i += 2;
+            } else if (chars[i] == '-' || chars[i] == '~')
+                && chars[i + 1..].starts_with(&['#', '}'])
+            {
+                state.comment = false;
+                i += 3;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if state.verbatim {
+            if chars[i..].starts_with(&['{', '%']) {
+                if let Some(end) = find_tag_end(&chars, i + 2) {
+                    let inner: String = chars[i + 2..end].iter().collect();
+                    let word = inner.trim().trim_matches(['-', '~']).trim();
+                    if word == "endverbatim" {
+                        out.extend(&chars[i..end + 2]);
+                        i = end + 2;
+                        state.verbatim = false;
+                        continue;
+                    }
+                }
+            }
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        if let Some(quote) = state.interp_string {
+            out.push(chars[i]);
+            if chars[i] == '\\'
+                && i + 1 < chars.len()
+                && (quote == '"' || matches!(chars[i + 1], '\'' | '\\'))
+            {
+                out.push(chars[i + 1]);
+                i += 2;
+            } else {
+                if chars[i] == quote {
+                    state.interp_string = None;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if state.interp > 0 {
+            out.push(chars[i]);
+            match chars[i] {
+                '"' | '\'' => state.interp_string = Some(chars[i]),
+                '{' => state.interp += 1,
+                '}' => state.interp -= 1,
+                _ => {}
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(quote) = state.string {
+            if quote == '"' && chars[i..].starts_with(&['#', '{']) {
+                out.extend(['#', '{']);
+                state.interp = 1;
+                i += 2;
+                continue;
+            }
+            out.push(chars[i]);
+            if chars[i] == '\\'
+                && i + 1 < chars.len()
+                && (quote == '"' || matches!(chars[i + 1], '\'' | '\\'))
+            {
+                out.push(chars[i + 1]);
+                i += 2;
+            } else {
+                if chars[i] == quote {
+                    state.string = None;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(close) = state.tag {
+            if matches!(chars[i], '"' | '\'') {
+                state.string = Some(chars[i]);
+                state.tag_text.push(chars[i]);
+                out.push(chars[i]);
+                i += 1;
+                continue;
+            }
+            if chars[i] == '{' {
+                state.tag_braces += 1;
+            } else if chars[i] == '}' && state.tag_braces > 0 {
+                state.tag_braces -= 1;
+                state.tag_text.push(chars[i]);
+                out.push(chars[i]);
+                i += 1;
+                continue;
+            }
+            if chars[i..].starts_with(&[close, '}']) {
+                out.extend([close, '}']);
+                i += 2;
+                let word = state
+                    .tag_text
+                    .trim()
+                    .trim_matches(['-', '~'])
+                    .trim()
+                    .to_string();
+                state.tag = None;
+                state.tag_text.clear();
+                state.tag_braces = 0;
+                if close == '%' && word == "verbatim" {
+                    state.verbatim = true;
+                }
+                continue;
+            }
+            state.tag_text.push(chars[i]);
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        if chars[i..].starts_with(&['{', '#']) {
+            state.comment = true;
+            i += 2;
+            // Whitespace-control markers.
+            if i < chars.len() && matches!(chars[i], '-' | '~') {
+                i += 1;
+            }
+            continue;
+        }
+        if chars[i..].starts_with(&['{', '{']) || chars[i..].starts_with(&['{', '%']) {
+            state.tag = Some(if chars[i + 1] == '{' { '}' } else { '%' });
+            state.tag_text.clear();
+            state.tag_braces = 0;
+            out.extend([chars[i], chars[i + 1]]);
+            i += 2;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out.iter().collect::<String>().trim_end().to_string()
+}
+
 /// Index of the `%}` closing a `{%` tag opened before
 /// `start`, or None if the tag does not close on this line.
 fn find_tag_end(chars: &[char], start: usize) -> Option<usize> {
@@ -10039,6 +10213,10 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     // strings and after a literal `<%%` are literal text.
     let erb_lang = matches!(lang_lower.as_str(), "erb" | "rhtml");
     let mut erb_state = ErbState::default();
+    // Twig: `{# ... #}` comments; markers in tag strings
+    // and `{% verbatim %}` bodies are literal text.
+    let twig_lang = lang_lower == "twig";
+    let mut twig_state = TwigState::default();
     let mut q_block = false;
     // SAS: `* ... ;` / `%* ... ;` statement and `/* ... */`
     // block comments; markers in strings and DATALINES data
@@ -10806,6 +10984,18 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 continue;
             }
             let stripped = strip_erb_comments(line, &mut erb_state);
+            if stripped.trim().is_empty() && !was_verbatim {
+                continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if twig_lang {
+            let was_verbatim = twig_state.verbatim || twig_state.string.is_some();
+            if line.trim().is_empty() && !was_verbatim {
+                continue;
+            }
+            let stripped = strip_twig_comments(line, &mut twig_state);
             if stripped.trim().is_empty() && !was_verbatim {
                 continue;
             }
@@ -15412,6 +15602,22 @@ mod tests {
         assert_eq!(
             minify_code(code, "erb"),
             "<h1><%= title %></h1>\n<p><%= \"<%# keep\" %> <%- '<%# keep' %></p>\n<% x = 1 # don't <%# keep %>\n<%%# literal %%>\n<!-- html -->\nab\n"
+        );
+    }
+
+    #[test]
+    fn minify_twig_comments_keep_verbatim_and_strings() {
+        // Twig was an unknown language, so `{# ... #}`
+        // comments were kept. They strip (multi-line and
+        // whitespace-control forms too), while markers in
+        // tag strings (incl. `#{ ... }` interpolation and
+        // hash literals) and `{% verbatim %}` bodies are
+        // literal text, HTML comments stay, and removal
+        // inserts no space.
+        let code = "{# header #}\n<h1>{{ title }}</h1> {# tail #}\n{#- multi\nline -#}\n<p>{{ \"{# keep\" }} {{ '{# keep' }} {{ {'a': '{#'} }}</p>\n<p>{{ \"#{ '{# keep' }\" }}</p>\n{% verbatim %}{# keep #}{{ x }}{% endverbatim %}\n<!-- html -->\na{# glued #}b\n";
+        assert_eq!(
+            minify_code(code, "twig"),
+            "<h1>{{ title }}</h1>\n<p>{{ \"{# keep\" }} {{ '{# keep' }} {{ {'a': '{#'} }}</p>\n<p>{{ \"#{ '{# keep' }\" }}</p>\n{% verbatim %}{# keep #}{{ x }}{% endverbatim %}\n<!-- html -->\nab\n"
         );
     }
 
