@@ -2130,3 +2130,22 @@ fn code_roc_comments_inferred_from_extension() {
         "x = \"# keep\"\ny = 1\n"
     );
 }
+
+#[test]
+fn code_zig_comments_inferred_from_extension() {
+    // .zig infers Zig: `//` comments dropped, `\\`
+    // multiline-string lines kept verbatim.
+    let path = std::env::temp_dir().join("clsaver-zig-test.zig");
+    std::fs::write(
+        &path,
+        "// header\nconst s = \"// keep\"; // tail\nconst m =\n    \\\\keep // this\n    ;\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "const s = \"// keep\";\nconst m =\n    \\\\keep // this\n    ;\n"
+    );
+}

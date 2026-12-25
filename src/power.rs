@@ -7503,6 +7503,47 @@ fn strip_tex_line(line: &str) -> String {
     out.iter().collect::<String>().trim_end().to_string()
 }
 
+/// Strip a Zig `//` comment from a line, keeping `//` inside
+/// `"..."` strings, `'x'` character literals and `@"..."`
+/// quoted identifiers (backslash escapes), and keeping a
+/// `\\` multiline-string segment verbatim to end of line:
+/// in Zig each multiline-string line starts (after indent)
+/// with `\\` and the rest is literal text, so a `//` there
+/// is content, not a comment. Zig has no block comments.
+fn strip_zig_comments(line: &str) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<char> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '/' if chars.get(i + 1) == Some(&'/') => break,
+            '\\' if chars.get(i + 1) == Some(&'\\') => {
+                out.extend_from_slice(&chars[i..]);
+                break;
+            }
+            q @ ('"' | '\'') => {
+                out.push(q);
+                i += 1;
+                while i < chars.len() {
+                    out.push(chars[i]);
+                    i += 1;
+                    if chars[i - 1] == '\\' && i < chars.len() {
+                        out.push(chars[i]);
+                        i += 1;
+                    } else if chars[i - 1] == q {
+                        break;
+                    }
+                }
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out.iter().collect::<String>().trim_end().to_string()
+}
+
 /// Code-aware minification preserving semantics: strips comments
 /// (string-aware for //, /* */, trailing #, markup `<!-- -->` and OCaml `(* *)`;
 /// JS regex literals, Rust raw strings, PHP heredocs, CSS
@@ -7905,6 +7946,9 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     let sml_lang = matches!(lang_lower.as_str(), "sml" | "standardml" | "standard-ml");
     let mut sml_block = 0usize;
     let mut sml_string = false;
+    // Zig: `//` line comments only (no block comments);
+    // `\\` multiline-string lines are literal text.
+    let zig_lang = lang_lower == "zig";
     let mut q_block = false;
     // SAS: `* ... ;` / `%* ... ;` statement and `/* ... */`
     // block comments; markers in strings and DATALINES data
@@ -8491,6 +8535,17 @@ pub fn minify_code(code: &str, lang: &str) -> String {
             let was_string = sml_string;
             let stripped = strip_sml_comments(line, &mut sml_block, &mut sml_string);
             if stripped.trim().is_empty() && !was_string {
+                continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if zig_lang {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let stripped = strip_zig_comments(line);
+            if stripped.trim().is_empty() {
                 continue;
             }
             out_lines.push(stripped);
@@ -12880,6 +12935,21 @@ mod tests {
         assert_eq!(
             minify_code(code, "sml"),
             "fun inc x' = x' + 1\nval s = \"(* keep *) \\\"q\\\"\"\nval c = #\"*\"\nval g = \"one \\\n   \\ two (* keep *)\"\nval y = a b\n"
+        );
+    }
+
+    #[test]
+    fn minify_zig_comments_keep_multiline_strings() {
+        // Zig fell through to the C-like path, which cut
+        // `\\` multiline-string lines at their `//` (string
+        // content lost). `//`/`///` comments strip, while
+        // markers in strings, char literals, `@"..."`
+        // identifiers and `\\` multiline lines are content,
+        // and a lone `/` stays division.
+        let code = "//! container doc\n// header\nconst std = @import(\"std\"); // tail\nconst s = \"keep // this \\\"q\\\"\";\nconst c = '/';\nconst @\"weird // name\" = 1; // tail\nconst multi =\n    \\\\keep // this line\n    \\\\\n    \\\\and // this\n    ;\nconst x = a / b; // div\n";
+        assert_eq!(
+            minify_code(code, "zig"),
+            "const std = @import(\"std\");\nconst s = \"keep // this \\\"q\\\"\";\nconst c = '/';\nconst @\"weird // name\" = 1;\nconst multi =\n    \\\\keep // this line\n    \\\\\n    \\\\and // this\n    ;\nconst x = a / b;\n"
         );
     }
 
