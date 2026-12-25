@@ -6654,6 +6654,88 @@ fn strip_blade_comments(line: &str, state: &mut BladeState) -> String {
     out.iter().collect::<String>().trim_end().to_string()
 }
 
+/// EJS template state carried across lines: inside a
+/// `<%# ... %>` comment, inside a `<% ... %>` scriptlet /
+/// output tag, or inside a string within one.
+#[derive(Default)]
+struct EjsState {
+    comment: bool,
+    in_tag: bool,
+    string: Option<char>,
+}
+
+/// Strip EJS `<%# ... %>` comments (including multi-line
+/// and `- %>` / `_ %>` slurp closers). Markers inside
+/// strings within `<% ... %>` / `<%= ... %>` / `<%- ... %>`
+/// tags and after a literal `<%%` are literal text and kept
+/// verbatim. Removing a comment does not insert a space:
+/// `a<%# c %>b` renders as `ab`. HTML `<!-- -->` comments
+/// render, so they stay.
+fn strip_ejs_comments(line: &str, state: &mut EjsState) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<char> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if state.comment {
+            if chars[i..].starts_with(&['%', '>']) {
+                state.comment = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(quote) = state.string {
+            out.push(chars[i]);
+            if chars[i] == '\\' && i + 1 < chars.len() {
+                out.push(chars[i + 1]);
+                i += 2;
+            } else {
+                if chars[i] == quote {
+                    state.string = None;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if state.in_tag {
+            if chars[i..].starts_with(&['%', '>']) {
+                out.extend(['%', '>']);
+                i += 2;
+                state.in_tag = false;
+            } else if matches!(chars[i], '"' | '\'' | '`') {
+                state.string = Some(chars[i]);
+                out.push(chars[i]);
+                i += 1;
+            } else {
+                out.push(chars[i]);
+                i += 1;
+            }
+            continue;
+        }
+        if chars[i..].starts_with(&['<', '%', '#']) {
+            state.comment = true;
+            i += 3;
+            continue;
+        }
+        // `<%%` is a literal `<%`, not a tag open.
+        if chars[i..].starts_with(&['<', '%', '%']) {
+            out.extend(['<', '%', '%']);
+            i += 3;
+            continue;
+        }
+        if chars[i..].starts_with(&['<', '%']) {
+            state.in_tag = true;
+            out.extend(['<', '%']);
+            i += 2;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out.iter().collect::<String>().trim_end().to_string()
+}
+
 /// Strip a Roc `#` line comment (`##` doc comments too).
 /// Markers inside `"..."` strings (backslash escapes,
 /// `$(...)` interpolation kept verbatim) and
@@ -9361,6 +9443,10 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     // directive strings and @verbatim bodies are literal.
     let blade_lang = lang_lower == "blade";
     let mut blade_state = BladeState::default();
+    // EJS: `<%# ... %>` comments; markers in tag strings
+    // and after a literal `<%%` are literal text.
+    let ejs_lang = lang_lower == "ejs";
+    let mut ejs_state = EjsState::default();
     let mut q_block = false;
     // SAS: `* ... ;` / `%* ... ;` statement and `/* ... */`
     // block comments; markers in strings and DATALINES data
@@ -10061,6 +10147,18 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 continue;
             }
             let stripped = strip_blade_comments(line, &mut blade_state);
+            if stripped.trim().is_empty() && !was_verbatim {
+                continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if ejs_lang {
+            let was_verbatim = ejs_state.string.is_some();
+            if line.trim().is_empty() && !was_verbatim {
+                continue;
+            }
+            let stripped = strip_ejs_comments(line, &mut ejs_state);
             if stripped.trim().is_empty() && !was_verbatim {
                 continue;
             }
@@ -14593,6 +14691,20 @@ mod tests {
         assert_eq!(
             minify_code(code, "blade"),
             "<h1>{{ $title }}</h1>\n<p>{{ '--}} keep' }} {!! \"{{-- keep\" !!}</p>\n@if($x === '{{--') yes @endif\n@verbatim\n{{-- keep --}}\n\n@endverbatim\n@php\n$s = '{{-- keep';\n@endphp\n@{{ name }} @@if(true)\n<!-- html -->\nab\n"
+        );
+    }
+
+    #[test]
+    fn minify_ejs_comments_keep_strings_and_literal() {
+        // EJS was an unknown language, so `<%# %>`
+        // comments were kept. They strip (multi-line and
+        // slurp closers too), while markers in tag strings
+        // and after a literal `<%%` are literal text, HTML
+        // comments stay, and removal inserts no space.
+        let code = "<%# header %>\n<h1><%= title %></h1> <%# tail -%>\n<%# multi\nline _%>\n<p><%= \"<%# keep\" %> <%- '<%# keep' %></p>\n<% const s = `<%# keep\n\n%> keep`; %>\n<%%# literal %>\n<!-- html -->\na<%# glued %>b\n";
+        assert_eq!(
+            minify_code(code, "ejs"),
+            "<h1><%= title %></h1>\n<p><%= \"<%# keep\" %> <%- '<%# keep' %></p>\n<% const s = `<%# keep\n\n%> keep`; %>\n<%%# literal %>\n<!-- html -->\nab\n"
         );
     }
 
