@@ -6736,6 +6736,220 @@ fn strip_ejs_comments(line: &str, state: &mut EjsState) -> String {
     out.iter().collect::<String>().trim_end().to_string()
 }
 
+/// FreeMarker template state carried across lines: inside
+/// a `<#-- ... -->` / `[#-- ... --]` comment, inside a
+/// `<#noparse>` body, or a stack of directive /
+/// interpolation / string frames.
+#[derive(Default)]
+struct FreemarkerState {
+    comment_close: Option<&'static str>,
+    noparse_close: Option<&'static str>,
+    stack: Vec<FreemarkerFrame>,
+}
+
+enum FreemarkerFrame {
+    // Directive / user-directive tag, closed by `>` (angle
+    // syntax) or `]` (square-bracket syntax) at depth 0.
+    Directive { close: char, depth: usize },
+    // `${ ... }` / `#{ ... }` interpolation, brace depth.
+    Interp { depth: usize },
+    Str { quote: char, raw: bool },
+}
+
+fn starts_with_str(chars: &[char], i: usize, pat: &str) -> bool {
+    let pat: Vec<char> = pat.chars().collect();
+    chars.len() - i >= pat.len() && chars[i..i + pat.len()] == pat[..]
+}
+
+/// Strip FreeMarker `<#-- ... -->` and `[#-- ... --]`
+/// comments (including multi-line). Markers inside strings
+/// within directives (`<#if x == "<#--">`), user directives
+/// and `${ ... }` interpolations, and inside
+/// `<#noparse>...</#noparse>` bodies, are literal text and
+/// kept verbatim. Removing a comment does not insert a
+/// space: `a<#-- c -->b` renders as `ab`. HTML
+/// `<!-- -->` comments render, so they stay.
+fn strip_freemarker_comments(line: &str, state: &mut FreemarkerState) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mut out: Vec<char> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if let Some(close) = state.comment_close {
+            if starts_with_str(&chars, i, close) {
+                state.comment_close = None;
+                i += close.len();
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(close) = state.noparse_close {
+            if starts_with_str(&chars, i, close) {
+                out.extend(close.chars());
+                i += close.len();
+                state.noparse_close = None;
+            } else {
+                out.push(chars[i]);
+                i += 1;
+            }
+            continue;
+        }
+        match state.stack.last_mut() {
+            Some(FreemarkerFrame::Str { quote, raw }) => {
+                let (quote, raw) = (*quote, *raw);
+                if !raw && starts_with_str(&chars, i, "${") {
+                    out.extend(['$', '{']);
+                    i += 2;
+                    state.stack.push(FreemarkerFrame::Interp { depth: 1 });
+                    continue;
+                }
+                out.push(chars[i]);
+                if !raw && chars[i] == '\\' && i + 1 < chars.len() {
+                    out.push(chars[i + 1]);
+                    i += 2;
+                } else {
+                    if chars[i] == quote {
+                        state.stack.pop();
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            Some(FreemarkerFrame::Interp { depth }) => {
+                // Raw string `r"..."` / `r'...'`.
+                if chars[i] == 'r'
+                    && chars.get(i + 1).is_some_and(|c| matches!(c, '"' | '\''))
+                    && (i == 0 || !chars[i - 1].is_ascii_alphanumeric() && chars[i - 1] != '_')
+                {
+                    let quote = chars[i + 1];
+                    out.extend(['r', quote]);
+                    i += 2;
+                    state.stack.push(FreemarkerFrame::Str { quote, raw: true });
+                    continue;
+                }
+                if matches!(chars[i], '"' | '\'') {
+                    let quote = chars[i];
+                    out.push(quote);
+                    i += 1;
+                    state.stack.push(FreemarkerFrame::Str { quote, raw: false });
+                    continue;
+                }
+                match chars[i] {
+                    '{' => *depth += 1,
+                    '}' => {
+                        *depth -= 1;
+                        if *depth == 0 {
+                            state.stack.pop();
+                        }
+                    }
+                    _ => {}
+                }
+                out.push(chars[i]);
+                i += 1;
+                continue;
+            }
+            Some(FreemarkerFrame::Directive { close, depth }) => {
+                let close = *close;
+                if chars[i] == 'r'
+                    && chars.get(i + 1).is_some_and(|c| matches!(c, '"' | '\''))
+                    && (i == 0 || !chars[i - 1].is_ascii_alphanumeric() && chars[i - 1] != '_')
+                {
+                    let quote = chars[i + 1];
+                    out.extend(['r', quote]);
+                    i += 2;
+                    state.stack.push(FreemarkerFrame::Str { quote, raw: true });
+                    continue;
+                }
+                if matches!(chars[i], '"' | '\'') {
+                    let quote = chars[i];
+                    out.push(quote);
+                    i += 1;
+                    state.stack.push(FreemarkerFrame::Str { quote, raw: false });
+                    continue;
+                }
+                if starts_with_str(&chars, i, "${") {
+                    out.extend(['$', '{']);
+                    i += 2;
+                    state.stack.push(FreemarkerFrame::Interp { depth: 1 });
+                    continue;
+                }
+                match chars[i] {
+                    '(' | '[' | '{' => *depth += 1,
+                    ')' | '}' => *depth = depth.saturating_sub(1),
+                    ']' if close == ']' && *depth == 0 => {
+                        out.push(chars[i]);
+                        i += 1;
+                        state.stack.pop();
+                        continue;
+                    }
+                    ']' => *depth = depth.saturating_sub(1),
+                    '>' if close == '>' && *depth == 0 => {
+                        out.push(chars[i]);
+                        i += 1;
+                        state.stack.pop();
+                        continue;
+                    }
+                    _ => {}
+                }
+                out.push(chars[i]);
+                i += 1;
+                continue;
+            }
+            None => {}
+        }
+        // Plain template text.
+        if starts_with_str(&chars, i, "<#--") {
+            state.comment_close = Some("-->");
+            i += 4;
+            continue;
+        }
+        if starts_with_str(&chars, i, "[#--") {
+            state.comment_close = Some("--]");
+            i += 4;
+            continue;
+        }
+        if starts_with_str(&chars, i, "<#noparse>") {
+            out.extend("<#noparse>".chars());
+            i += "<#noparse>".len();
+            state.noparse_close = Some("</#noparse>");
+            continue;
+        }
+        if starts_with_str(&chars, i, "[#noparse]") {
+            out.extend("[#noparse]".chars());
+            i += "[#noparse]".len();
+            state.noparse_close = Some("[/#noparse]");
+            continue;
+        }
+        if starts_with_str(&chars, i, "${") || starts_with_str(&chars, i, "#{") {
+            out.extend([chars[i], '{']);
+            i += 2;
+            state.stack.push(FreemarkerFrame::Interp { depth: 1 });
+            continue;
+        }
+        let directive = ["</#", "<#", "</@", "<@"]
+            .iter()
+            .find(|pat| starts_with_str(&chars, i, pat))
+            .map(|pat| (*pat, '>'))
+            .or_else(|| {
+                ["[/#", "[#", "[/@", "[@"]
+                    .iter()
+                    .find(|pat| starts_with_str(&chars, i, pat))
+                    .map(|pat| (*pat, ']'))
+            });
+        if let Some((pat, close)) = directive {
+            out.extend(pat.chars());
+            i += pat.len();
+            state
+                .stack
+                .push(FreemarkerFrame::Directive { close, depth: 0 });
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out.iter().collect::<String>().trim_end().to_string()
+}
+
 /// Strip a Roc `#` line comment (`##` doc comments too).
 /// Markers inside `"..."` strings (backslash escapes,
 /// `$(...)` interpolation kept verbatim) and
@@ -9447,6 +9661,11 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     // and after a literal `<%%` are literal text.
     let ejs_lang = lang_lower == "ejs";
     let mut ejs_state = EjsState::default();
+    // FreeMarker: `<#-- -->` / `[#-- --]` comments; markers
+    // in directive/interpolation strings and noparse bodies
+    // are literal text.
+    let freemarker_lang = matches!(lang_lower.as_str(), "freemarker" | "ftl");
+    let mut freemarker_state = FreemarkerState::default();
     let mut q_block = false;
     // SAS: `* ... ;` / `%* ... ;` statement and `/* ... */`
     // block comments; markers in strings and DATALINES data
@@ -10159,6 +10378,22 @@ pub fn minify_code(code: &str, lang: &str) -> String {
                 continue;
             }
             let stripped = strip_ejs_comments(line, &mut ejs_state);
+            if stripped.trim().is_empty() && !was_verbatim {
+                continue;
+            }
+            out_lines.push(stripped);
+            continue;
+        }
+        if freemarker_lang {
+            let was_verbatim = freemarker_state.noparse_close.is_some()
+                || matches!(
+                    freemarker_state.stack.last(),
+                    Some(FreemarkerFrame::Str { .. })
+                );
+            if line.trim().is_empty() && !was_verbatim {
+                continue;
+            }
+            let stripped = strip_freemarker_comments(line, &mut freemarker_state);
             if stripped.trim().is_empty() && !was_verbatim {
                 continue;
             }
@@ -14705,6 +14940,21 @@ mod tests {
         assert_eq!(
             minify_code(code, "ejs"),
             "<h1><%= title %></h1>\n<p><%= \"<%# keep\" %> <%- '<%# keep' %></p>\n<% const s = `<%# keep\n\n%> keep`; %>\n<%%# literal %>\n<!-- html -->\nab\n"
+        );
+    }
+
+    #[test]
+    fn minify_freemarker_comments_keep_strings_and_noparse() {
+        // FreeMarker was an unknown language, so
+        // `<#-- -->` comments were kept. They strip
+        // (multi-line and `[#-- --]` too), while markers
+        // in directive/interpolation strings (incl. raw)
+        // and `<#noparse>` bodies are literal text, HTML
+        // comments stay, and removal inserts no space.
+        let code = "<#-- header -->\n<h1>${title}</h1> <#-- tail -->\n<#-- multi\nline -->\n[#-- square --]\n<p>${\"<#-- keep\"} ${r'<#-- keep'} <#if x == \"[#--\">yes</#if></p>\n<@card title=\"<#-- keep\" />\n<#noparse>\n<#-- keep -->\n\n</#noparse>\n<!-- html -->\na<#-- glued -->b\n";
+        assert_eq!(
+            minify_code(code, "freemarker"),
+            "<h1>${title}</h1>\n<p>${\"<#-- keep\"} ${r'<#-- keep'} <#if x == \"[#--\">yes</#if></p>\n<@card title=\"<#-- keep\" />\n<#noparse>\n<#-- keep -->\n\n</#noparse>\n<!-- html -->\nab\n"
         );
     }
 

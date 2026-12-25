@@ -515,6 +515,7 @@ fn lang_of(args: &[String], text: &str) -> String {
             "jinja" | "jinja2" | "j2" => Some("jinja"),
             "hbs" | "handlebars" | "mustache" => Some("handlebars"),
             "ejs" => Some("ejs"),
+            "ftl" | "ftlh" | "ftlx" => Some("freemarker"),
             "sas" => Some("sas"),
             "do" | "ado" | "mata" => Some("stata"),
             "jl" => Some("julia"),
