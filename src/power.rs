@@ -6361,7 +6361,7 @@ fn strip_twig_comments(line: &str, state: &mut TwigState) -> String {
                 if let Some(end) = find_tag_end(&chars, i + 2) {
                     let inner: String = chars[i + 2..end].iter().collect();
                     let word = inner.trim().trim_matches(['-', '~']).trim();
-                    if word == "endverbatim" {
+                    if word == "endverbatim" || word == "endraw" {
                         out.extend(&chars[i..end + 2]);
                         i = end + 2;
                         state.verbatim = false;
@@ -6451,7 +6451,7 @@ fn strip_twig_comments(line: &str, state: &mut TwigState) -> String {
                 state.tag = None;
                 state.tag_text.clear();
                 state.tag_braces = 0;
-                if close == '%' && word == "verbatim" {
+                if close == '%' && (word == "verbatim" || word == "raw") {
                     state.verbatim = true;
                 }
                 continue;
@@ -10841,9 +10841,12 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     // StringName/NodePath) are content.
     let gdscript_lang = matches!(lang_lower.as_str(), "gdscript" | "gd");
     let mut gdscript_triple: Option<(char, bool)> = None;
-    // Jinja: `{# ... #}` comments; markers in tag strings
+    // Jinja/Nunjucks: `{# ... #}` comments; markers in tag strings
     // and `{% raw %}` bodies are literal text.
-    let jinja_lang = matches!(lang_lower.as_str(), "jinja" | "jinja2");
+    let jinja_lang = matches!(
+        lang_lower.as_str(),
+        "jinja" | "jinja2" | "j2" | "nunjucks" | "njk"
+    );
     let mut jinja_state = JinjaState::default();
     // Handlebars/Mustache: `{{!-- --}}` / `{{! }}` comments;
     // markers in tag strings and raw blocks are literal.
@@ -10874,9 +10877,9 @@ pub fn minify_code(code: &str, lang: &str) -> String {
     // strings and after a literal `<%%` are literal text.
     let erb_lang = matches!(lang_lower.as_str(), "erb" | "rhtml");
     let mut erb_state = ErbState::default();
-    // Twig: `{# ... #}` comments; markers in tag strings
-    // and `{% verbatim %}` bodies are literal text.
-    let twig_lang = lang_lower == "twig";
+    // Twig/Pebble: `{# ... #}` comments; markers in tag strings
+    // and `{% verbatim %}` / `{% raw %}` bodies are literal text.
+    let twig_lang = matches!(lang_lower.as_str(), "twig" | "pebble" | "peb");
     let mut twig_state = TwigState::default();
     // Razor: `@* ... *@` comments; markers in C# strings
     // within code blocks / expressions are literal text.
@@ -16315,6 +16318,41 @@ mod tests {
             minify_code(code, "twig"),
             "<h1>{{ title }}</h1>\n<p>{{ \"{# keep\" }} {{ '{# keep' }} {{ {'a': '{#'} }}</p>\n<p>{{ \"#{ '{# keep' }\" }}</p>\n{% verbatim %}{# keep #}{{ x }}{% endverbatim %}\n<!-- html -->\nab\n"
         );
+    }
+
+    #[test]
+    fn minify_nunjucks_comments_keep_raw_and_strings() {
+        // Nunjucks was an unknown language, so `{# ... #}`
+        // comments were kept. They strip (multi-line and
+        // whitespace-control forms too), while markers in
+        // tag strings and `{% raw %}` / `{% verbatim %}`
+        // bodies are literal text, HTML comments stay,
+        // and removal inserts no space.
+        let code = "{# header #}\n<h1>{{ title }}</h1> {# tail #}\n{#- multi\nline -#}\n{% set x = \"{# keep\" %} {{ '{# keep' }}\n{% raw %}{# keep #}{{ x }}{% endraw %}\n{% verbatim %}{# keep #}{% endverbatim %}\n<!-- html -->\na{# glued #}b\n";
+        for lang in ["nunjucks", "njk"] {
+            assert_eq!(
+                minify_code(code, lang),
+                "<h1>{{ title }}</h1>\n{% set x = \"{# keep\" %} {{ '{# keep' }}\n{% raw %}{# keep #}{{ x }}{% endraw %}\n{% verbatim %}{# keep #}{% endverbatim %}\n<!-- html -->\nab\n"
+            );
+        }
+    }
+
+    #[test]
+    fn minify_pebble_comments_keep_verbatim_and_strings() {
+        // Pebble was an unknown language, so `{# ... #}`
+        // comments were kept. They strip (multi-line and
+        // whitespace-control forms too), while markers in
+        // tag strings (incl. `#{ ... }` interpolation) and
+        // `{% verbatim %}` / `{% raw %}` bodies are literal
+        // text, HTML comments stay, and removal inserts
+        // no space.
+        let code = "{# header #}\n<h1>{{ title }}</h1> {# tail #}\n{#- multi\nline -#}\n<p>{{ \"{# keep\" }} {{ '{# keep' }}</p>\n<p>{{ \"#{ '{# keep' }\" }}</p>\n{% verbatim %}{# keep #}{{ x }}{% endverbatim %}\n{% raw %}{# keep #}{{ x }}{% endraw %}\n<!-- html -->\na{# glued #}b\n";
+        for lang in ["pebble", "peb"] {
+            assert_eq!(
+                minify_code(code, lang),
+                "<h1>{{ title }}</h1>\n<p>{{ \"{# keep\" }} {{ '{# keep' }}</p>\n<p>{{ \"#{ '{# keep' }\" }}</p>\n{% verbatim %}{# keep #}{{ x }}{% endverbatim %}\n{% raw %}{# keep #}{{ x }}{% endraw %}\n<!-- html -->\nab\n"
+            );
+        }
     }
 
     #[test]

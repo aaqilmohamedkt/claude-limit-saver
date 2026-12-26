@@ -513,6 +513,8 @@ fn lang_of(args: &[String], text: &str) -> String {
             "nix" => Some("nix"),
             "gd" => Some("gdscript"),
             "jinja" | "jinja2" | "j2" => Some("jinja"),
+            "njk" | "nunjucks" => Some("nunjucks"),
+            "peb" | "pebble" => Some("pebble"),
             "hbs" | "handlebars" | "mustache" => Some("handlebars"),
             "ejs" => Some("ejs"),
             "ftl" | "ftlh" | "ftlx" => Some("freemarker"),

@@ -2459,3 +2459,41 @@ fn code_velocity_comments_inferred_from_extension() {
         );
     }
 }
+
+#[test]
+fn code_nunjucks_comments_inferred_from_extension() {
+    // .njk infers Nunjucks: `{# #}` comments dropped,
+    // markers in tag strings and raw bodies kept.
+    let path = std::env::temp_dir().join("clsaver-nunjucks-test.njk");
+    std::fs::write(
+        &path,
+        "{# header #}\n<h1>{{ title }}</h1> {# tail #}\n{% set x = \"{# keep\" %}\n{% raw %}{# keep #}{% endraw %}\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "<h1>{{ title }}</h1>\n{% set x = \"{# keep\" %}\n{% raw %}{# keep #}{% endraw %}\n"
+    );
+}
+
+#[test]
+fn code_pebble_comments_inferred_from_extension() {
+    // .peb infers Pebble: `{# #}` comments dropped,
+    // markers in tag strings and verbatim bodies kept.
+    let path = std::env::temp_dir().join("clsaver-pebble-test.peb");
+    std::fs::write(
+        &path,
+        "{# header #}\n<h1>{{ title }}</h1> {# tail #}\n<p>{{ \"{# keep\" }}</p>\n{% verbatim %}{# keep #}{% endverbatim %}\n",
+    )
+    .unwrap();
+    let out = run(&["code", path.to_str().unwrap()], b"");
+    let _ = std::fs::remove_file(&path);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "<h1>{{ title }}</h1>\n<p>{{ \"{# keep\" }}</p>\n{% verbatim %}{# keep #}{% endverbatim %}\n"
+    );
+}
